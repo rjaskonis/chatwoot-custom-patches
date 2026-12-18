@@ -1,0 +1,524 @@
+diff --git a/app/controllers/api/v1/accounts/conversations/message_forwards_controller.rb b/app/controllers/api/v1/accounts/conversations/message_forwards_controller.rb
+new file mode 100644
+index 0000000000..135c17311f
+--- /dev/null
++++ b/app/controllers/api/v1/accounts/conversations/message_forwards_controller.rb
+@@ -0,0 +1,65 @@
++class Api::V1::Accounts::Conversations::MessageForwardsController < Api::V1::Accounts::Conversations::BaseController
++  CONTACT_LIMIT = 25
++  SEARCH_LIMIT = 100
++
++  before_action :authorize_forwarding
++
++  def show
++    query = params[:q]
++    return render_forwarding_error(:invalid_search) unless query.nil? || (query.is_a?(String) && query.length <= SEARCH_LIMIT)
++
++    matches = matching_contacts(query.to_s.strip).limit(CONTACT_LIMIT + 1).pluck(:id, Contact.arel_table[:name], Contact.arel_table[:phone_number])
++    contacts = matches.first(CONTACT_LIMIT).map { |id, name, phone_number| { id: id, name: name, phone_number: phone_number } }
++    render json: { contacts: contacts, more: matches.length > CONTACT_LIMIT }
++  end
++
++  def create
++    id = params[:contact_inbox_id]
++    return render_forwarding_error(:invalid_contact) unless id.is_a?(Integer) && id.positive?
++
++    recipient = recipients.find(id)
++    destination = recipient.with_lock do
++      conversation = recipient.conversations.where(account_id: Current.account.id).order(last_activity_at: :desc, id: :desc).first ||
++                     recipient.conversations.build(account: Current.account, inbox: @conversation.inbox, contact: recipient.contact)
++      authorize conversation, :show?
++      next unless conversation.can_reply?
++
++      conversation.save! if conversation.new_record?
++      @forwarder.perform(user: Current.user, conversation: conversation)
++      conversation
++    end
++    return render_forwarding_error(:unavailable_destination) unless destination
++
++    render json: { conversation_id: destination.display_id }, status: :created
++  rescue ActiveRecord::RecordInvalid
++    render_forwarding_error(:could_not_forward)
++  end
++
++  private
++
++  def authorize_forwarding
++    raise Pundit::NotAuthorizedError unless Current.user.is_a?(User) && @conversation.inbox.api?
++
++    authorize @conversation.inbox, :show?
++    source = @conversation.messages.find(params[:message_id])
++    @forwarder = Messages::ForwardToContactService.new(source)
++    render_forwarding_error(:unsupported_message) unless @forwarder.eligible?
++  end
++
++  def recipients
++    @conversation.inbox.contact_inboxes.joins(:contact).merge(Current.account.contacts.where(blocked: false))
++  end
++
++  def matching_contacts(query)
++    contacts = Contact.arel_table
++    scope = recipients.order(contacts[:name].asc, :id)
++    return scope if query.blank?
++
++    pattern = "%#{ActiveRecord::Base.sanitize_sql_like(query)}%"
++    scope.where(contacts[:name].matches(pattern).or(contacts[:phone_number].matches(pattern)))
++  end
++
++  def render_forwarding_error(key)
++    render_could_not_create_error(I18n.t(key, scope: 'custom_message_forwarding'))
++  end
++end
+diff --git a/app/javascript/dashboard/api/inbox/message.js b/app/javascript/dashboard/api/inbox/message.js
+index ed83c460d2..9250daa7c8 100644
+--- a/app/javascript/dashboard/api/inbox/message.js
++++ b/app/javascript/dashboard/api/inbox/message.js
+@@ -109,6 +109,20 @@ class MessageApi extends ApiClient {
+     });
+   }
+ 
++  getForwardingContacts(conversationId, messageId, query, signal) {
++    return axios.get(
++      `${this.url}/${conversationId}/messages/${messageId}/forwarding`,
++      { params: { q: query }, signal }
++    );
++  }
++
++  forwardToContact(conversationId, messageId, contactInboxId) {
++    return axios.post(
++      `${this.url}/${conversationId}/messages/${messageId}/forwarding`,
++      { contact_inbox_id: contactInboxId }
++    );
++  }
++
+   delete(conversationID, messageId) {
+     return axios.delete(`${this.url}/${conversationID}/messages/${messageId}`);
+   }
+diff --git a/app/javascript/dashboard/components-next/message/Message.vue b/app/javascript/dashboard/components-next/message/Message.vue
+index 28f2cd6d2a..ab63a0dcd2 100644
+--- a/app/javascript/dashboard/components-next/message/Message.vue
++++ b/app/javascript/dashboard/components-next/message/Message.vue
+@@ -3,15 +3,15 @@ import { onMounted, computed, ref, toRefs } from 'vue';
+ import { useTimeoutFn } from '@vueuse/core';
+ import { provideMessageContext } from './provider.js';
+ import { isContactSide } from 'dashboard/store/modules/conversations/helpers';
+-import { useTrack } from 'dashboard/composables';
++import { useAlert, useTrack } from 'dashboard/composables';
+ import { useMapGetter } from 'dashboard/composables/store';
+ import { emitter } from 'shared/helpers/mitt';
+ import { useI18n } from 'vue-i18n';
+-import { useRoute } from 'vue-router';
++import { useRoute, useRouter } from 'vue-router';
+ import { LocalStorage } from 'shared/helpers/localStorage';
+ import { ACCOUNT_EVENTS } from 'dashboard/helper/AnalyticsHelper/events';
+ import { LOCAL_STORAGE_KEYS } from 'dashboard/constants/localStorage';
+-import { getInboxIconByType } from 'dashboard/helper/inbox';
++import { getInboxIconByType, INBOX_TYPES } from 'dashboard/helper/inbox';
+ import { BUS_EVENTS } from 'shared/constants/busEvents';
+ import {
+   MESSAGE_TYPES,
+@@ -47,6 +47,7 @@ import WhatsappReferral from './bubbles/Text/WhatsappReferral.vue';
+ 
+ import MessageError from './MessageError.vue';
+ import ForwardEmailPanel from './forward/ForwardEmailPanel.vue';
++import ForwardToContactDialog from './forward/ForwardToContactDialog.vue';
+ import ForwardedEmailBanner from './forward/ForwardedEmailBanner.vue';
+ import ContextMenu from 'dashboard/modules/conversations/components/MessageContextMenu.vue';
+ import { useBranding } from 'shared/composables/useBranding';
+@@ -150,9 +151,17 @@ const contextMenuPosition = ref({});
+ const showBackgroundHighlight = ref(false);
+ const showContextMenu = ref(false);
+ const showForwardEmail = ref(false);
++const showForwardToContact = ref(false);
+ const forwardEmailPosition = ref({});
+ const { t } = useI18n();
+ const route = useRoute();
++const router = useRouter();
++const FORWARDABLE_FILE_TYPES = [
++  ATTACHMENT_TYPES.IMAGE,
++  ATTACHMENT_TYPES.VIDEO,
++  ATTACHMENT_TYPES.AUDIO,
++  ATTACHMENT_TYPES.FILE,
++];
+ const inboxGetter = useMapGetter('inboxes/getInbox');
+ const inbox = computed(() => inboxGetter.value(props.inboxId) || {});
+ const isOnChatwootCloud = useMapGetter('globalConfig/isOnChatwootCloud');
+@@ -428,6 +437,17 @@ const contextMenuEnabledOptions = computed(() => {
+     props.status === MESSAGE_STATUS.PROGRESS;
+ 
+   return {
++    customForward:
++      inbox.value.channel_type === INBOX_TYPES.API &&
++      (isOutgoing || props.messageType === MESSAGE_TYPES.INCOMING) &&
++      props.contentType === CONTENT_TYPES.TEXT &&
++      !props.private &&
++      !isMessageDeleted.value &&
++      !isFailedOrProcessing &&
++      (hasText || hasAttachments) &&
++      props.attachments.every(attachment =>
++        FORWARDABLE_FILE_TYPES.includes(attachment.fileType)
++      ),
+     copy: hasText,
+     delete:
+       (hasText || hasAttachments) &&
+@@ -504,6 +524,17 @@ function closeContextMenu() {
+   contextMenuPosition.value = { x: null, y: null };
+ }
+ 
++function goToForwardedConversation(conversationId) {
++  useAlert(t('CONVERSATION.CUSTOM_FORWARDING.SUCCESS'));
++  router.push({
++    name: 'inbox_conversation',
++    params: {
++      accountId: route.params.accountId,
++      conversation_id: conversationId,
++    },
++  });
++}
++
+ function openForwardEmail() {
+   forwardEmailPosition.value = { ...contextMenuPosition.value };
+   showForwardEmail.value = true;
+@@ -669,6 +700,14 @@ provideMessageContext({
+         @close="closeContextMenu"
+         @reply-to="handleReplyTo"
+         @forward-email="openForwardEmail"
++        @forward-to-contact="showForwardToContact = true"
++      />
++      <ForwardToContactDialog
++        v-if="showForwardToContact"
++        :conversation-id="conversationId"
++        :message-id="id"
++        @forwarded="goToForwardedConversation"
++        @close="showForwardToContact = false"
+       />
+       <ForwardEmailPanel
+         v-if="showForwardEmail"
+diff --git a/app/javascript/dashboard/components-next/message/bubbles/Base.vue b/app/javascript/dashboard/components-next/message/bubbles/Base.vue
+index c5f125ff77..c3582868f0 100644
+--- a/app/javascript/dashboard/components-next/message/bubbles/Base.vue
++++ b/app/javascript/dashboard/components-next/message/bubbles/Base.vue
+@@ -20,6 +20,7 @@ const props = defineProps({
+ const {
+   variant,
+   orientation,
++  contentAttributes,
+   inReplyTo,
+   shouldGroupWithNext,
+   id,
+@@ -132,6 +133,12 @@ const replyToPreview = computed(() => {
+         class="prose prose-bubble line-clamp-2"
+       />
+     </div>
++    <p
++      v-if="contentAttributes?.forwardedToContact === true"
++      class="mb-1 text-xs italic text-n-slate-11"
++    >
++      {{ t('CONVERSATION.CUSTOM_FORWARDING.BADGE') }}
++    </p>
+     <slot />
+     <template v-if="shouldShowMeta">
+       <CaptainGenerationDetails
+diff --git a/app/javascript/dashboard/components-next/message/forward/ForwardToContactDialog.vue b/app/javascript/dashboard/components-next/message/forward/ForwardToContactDialog.vue
+new file mode 100644
+index 0000000000..afd3933752
+--- /dev/null
++++ b/app/javascript/dashboard/components-next/message/forward/ForwardToContactDialog.vue
+@@ -0,0 +1,146 @@
++<script setup>
++import { onMounted, ref, useTemplateRef, watch } from 'vue';
++import { watchDebounced } from '@vueuse/core';
++import { useI18n } from 'vue-i18n';
++import MessageAPI from 'dashboard/api/inbox/message';
++import { useAbortableRequest } from 'dashboard/composables/useAbortableRequest';
++import Dialog from 'dashboard/components-next/dialog/Dialog.vue';
++import Input from 'dashboard/components-next/input/Input.vue';
++
++const SEARCH_DEBOUNCE_MS = 250;
++const SEARCH_MAX_LENGTH = 100;
++
++const props = defineProps({
++  conversationId: { type: Number, required: true },
++  messageId: { type: Number, required: true },
++});
++const emit = defineEmits(['close', 'forwarded']);
++const { t } = useI18n();
++const dialog = useTemplateRef('dialog');
++const search = ref('');
++const selectedId = ref(null);
++const contacts = ref([]);
++const more = ref(false);
++const loading = ref(true);
++const sending = ref(false);
++const loadError = ref(false);
++const sendError = ref(false);
++const { run, abort } = useAbortableRequest();
++
++async function loadContacts() {
++  try {
++    const response = await run(signal =>
++      MessageAPI.getForwardingContacts(
++        props.conversationId,
++        props.messageId,
++        search.value.trim(),
++        signal
++      )
++    );
++    if (!response) return;
++    contacts.value = response.data.contacts;
++    more.value = response.data.more;
++    loading.value = false;
++  } catch {
++    loadError.value = true;
++    loading.value = false;
++  }
++}
++
++async function forwardMessage() {
++  if (!selectedId.value || sending.value) return;
++
++  sending.value = true;
++  sendError.value = false;
++  let response;
++  try {
++    response = await MessageAPI.forwardToContact(
++      props.conversationId,
++      props.messageId,
++      selectedId.value
++    );
++  } catch {
++    sendError.value = true;
++    return;
++  } finally {
++    sending.value = false;
++  }
++  emit('forwarded', response.data.conversation_id);
++  dialog.value.close();
++}
++
++watch(search, () => {
++  abort();
++  selectedId.value = null;
++  loading.value = true;
++  loadError.value = false;
++  sendError.value = false;
++});
++watchDebounced(search, loadContacts, { debounce: SEARCH_DEBOUNCE_MS });
++onMounted(() => {
++  dialog.value.open();
++  loadContacts();
++});
++</script>
++
++<template>
++  <Dialog
++    ref="dialog"
++    width="sm"
++    :title="t('CONVERSATION.CONTEXT_MENU.CUSTOM_FORWARD')"
++    :confirm-button-label="t('CONVERSATION.CONTEXT_MENU.CUSTOM_FORWARD')"
++    :disable-confirm-button="!selectedId || sending"
++    :disable-close="sending"
++    :is-loading="sending"
++    @confirm="forwardMessage"
++    @close="emit('close')"
++  >
++    <Input
++      v-model="search"
++      :label="t('CONVERSATION.CUSTOM_FORWARDING.SEARCH')"
++      :placeholder="t('CONVERSATION.CUSTOM_FORWARDING.SEARCH')"
++      :maxlength="SEARCH_MAX_LENGTH"
++      :disabled="sending"
++      autofocus
++    />
++    <p v-if="loading" class="text-sm text-n-slate-11" role="status">
++      {{ t('CONVERSATION.CUSTOM_FORWARDING.LOADING') }}
++    </p>
++    <p v-else-if="loadError" class="text-sm text-n-ruby-9" role="alert">
++      {{ t('CONVERSATION.CUSTOM_FORWARDING.LOAD_ERROR') }}
++    </p>
++    <p v-else-if="!contacts.length" class="text-sm text-n-slate-11">
++      {{ t('CONVERSATION.CUSTOM_FORWARDING.EMPTY') }}
++    </p>
++    <fieldset v-else class="flex flex-col gap-1 overflow-y-auto max-h-64">
++      <legend class="sr-only">
++        {{ t('CONVERSATION.CUSTOM_FORWARDING.RECIPIENT') }}
++      </legend>
++      <label
++        v-for="contact in contacts"
++        :key="contact.id"
++        class="flex items-center gap-2 p-2 rounded-md cursor-pointer hover:bg-n-alpha-2"
++      >
++        <input
++          v-model="selectedId"
++          type="radio"
++          name="forwarding-contact"
++          :value="contact.id"
++          :disabled="sending"
++        />
++        <span class="flex flex-col min-w-0">
++          <span class="truncate text-sm text-n-slate-12">{{ contact.name }}</span>
++          <span v-if="contact.phone_number" class="text-xs text-n-slate-11">
++            {{ contact.phone_number }}
++          </span>
++        </span>
++      </label>
++      <p v-if="more" class="p-2 text-xs text-n-slate-11">
++        {{ t('CONVERSATION.CUSTOM_FORWARDING.MORE') }}
++      </p>
++    </fieldset>
++    <p v-if="sendError" class="text-sm text-n-ruby-9" role="alert">
++      {{ t('CONVERSATION.CUSTOM_FORWARDING.SEND_ERROR') }}
++    </p>
++  </Dialog>
++</template>
+diff --git a/app/javascript/dashboard/i18n/locale/en/conversation.json b/app/javascript/dashboard/i18n/locale/en/conversation.json
+index 4284322e7b..492e1ffb04 100644
+--- a/app/javascript/dashboard/i18n/locale/en/conversation.json
++++ b/app/javascript/dashboard/i18n/locale/en/conversation.json
+@@ -398,7 +398,19 @@
+       "REMOVE": "Remove",
+       "ASSIGN": "Assign"
+     },
++    "CUSTOM_FORWARDING": {
++      "BADGE": "Encaminhada",
++      "SEARCH": "Search contacts in this inbox",
++      "RECIPIENT": "Recipient",
++      "LOADING": "Loading contacts…",
++      "EMPTY": "No contacts found in this inbox.",
++      "MORE": "Search by name or phone number to narrow the list.",
++      "LOAD_ERROR": "Could not load contacts for this message.",
++      "SEND_ERROR": "Could not confirm the forward. Check the destination before trying again.",
++      "SUCCESS": "Message forwarded."
++    },
+     "CONTEXT_MENU": {
++      "CUSTOM_FORWARD": "Encaminhar",
+       "COPY": "Copy",
+       "REPLY_TO": "Reply to this message",
+       "FORWARD_EMAIL": "Forward email",
+diff --git a/app/javascript/dashboard/modules/conversations/components/MessageContextMenu.vue b/app/javascript/dashboard/modules/conversations/components/MessageContextMenu.vue
+index d4da47a9f3..8f09ffcef8 100644
+--- a/app/javascript/dashboard/modules/conversations/components/MessageContextMenu.vue
++++ b/app/javascript/dashboard/modules/conversations/components/MessageContextMenu.vue
+@@ -47,7 +47,7 @@ export default {
+       default: false,
+     },
+   },
+-  emits: ['open', 'close', 'replyTo', 'forwardEmail'],
++  emits: ['open', 'close', 'replyTo', 'forwardEmail', 'forwardToContact'],
+   setup() {
+     const { getPlainText } = useMessageFormatter();
+ 
+@@ -136,6 +136,10 @@ export default {
+       }
+       this.handleClose();
+     },
++    handleForwardToContact() {
++      this.$emit('forwardToContact');
++      this.handleClose();
++    },
+     handleReplyTo() {
+       this.$emit('replyTo', this.message);
+       this.handleClose();
+@@ -248,6 +252,15 @@ export default {
+           variant="icon"
+           @click.stop="handleTranslate"
+         />
++        <MenuItem
++          v-if="enabledOptions['customForward']"
++          :option="{
++            icon: 'arrow-forward',
++            label: $t('CONVERSATION.CONTEXT_MENU.CUSTOM_FORWARD'),
++          }"
++          variant="icon"
++          @click.stop="handleForwardToContact"
++        />
+         <hr />
+         <MenuItem
+           v-if="enabledOptions['copyLink']"
+diff --git a/app/javascript/dashboard/modules/conversations/components/specs/MessageContextMenu.spec.js b/app/javascript/dashboard/modules/conversations/components/specs/MessageContextMenu.spec.js
+index 9fd123d7ed..afc1daeee1 100644
+--- a/app/javascript/dashboard/modules/conversations/components/specs/MessageContextMenu.spec.js
++++ b/app/javascript/dashboard/modules/conversations/components/specs/MessageContextMenu.spec.js
+@@ -37,6 +37,18 @@ const menuItem = (wrapper, label) =>
+   wrapper.findAll('.menu').find(item => item.text() === label);
+ 
+ describe('MessageContextMenu', () => {
++  it('opens contact forwarding only when it is available', async () => {
++    const wrapper = mountMenu({ customForward: true });
++    await menuItem(wrapper, 'Encaminhar').trigger('click');
++
++    expect(wrapper.emitted('forwardToContact')).toHaveLength(1);
++    expect(wrapper.emitted('close')).toHaveLength(1);
++
++    await wrapper.setProps({ enabledOptions: {} });
++    expect(menuItem(wrapper, 'Encaminhar')).toBeUndefined();
++    wrapper.unmount();
++  });
++
+   it('offers forward email first and emits it on click', async () => {
+     const wrapper = mountMenu({ forwardEmail: true, copy: true });
+     const labels = wrapper.findAll('.menu').map(item => item.text());
+diff --git a/app/services/messages/forward_to_contact_service.rb b/app/services/messages/forward_to_contact_service.rb
+new file mode 100644
+index 0000000000..e5d92c6435
+--- /dev/null
++++ b/app/services/messages/forward_to_contact_service.rb
+@@ -0,0 +1,29 @@
++class Messages::ForwardToContactService
++  FILE_TYPES = %w[image audio video file].freeze
++
++  def initialize(message)
++    @message = message
++  end
++
++  def eligible?
++    return false unless (@message.incoming? || @message.outgoing?) && @message.text?
++    return false if @message.private? || @message.deleted || @message.is_unsupported || @message.failed?
++
++    (@message.content.present? || files.any?) && files.all? { |attachment| FILE_TYPES.include?(attachment.file_type) && attachment.file.attached? }
++  end
++
++  def perform(user:, conversation:)
++    Messages::MessageBuilder.new(user, conversation, {
++                                   content: @message.content,
++                                   content_attributes: { forwarded_to_contact: true },
++                                   attachments: files.map { |attachment| attachment.file.blob },
++                                   is_voice_message: files.any? { |attachment| attachment.meta&.[]('is_voice_message') }
++                                 }).perform
++  end
++
++  private
++
++  def files
++    @files ||= @message.attachments.with_attached_file.to_a
++  end
++end
+diff --git a/config/locales/en.yml b/config/locales/en.yml
+index f49006d523..7999a7e5a6 100644
+--- a/config/locales/en.yml
++++ b/config/locales/en.yml
+@@ -30,6 +30,12 @@
+ # available at https://guides.rubyonrails.org/i18n.html.
+ 
+ en:
++  custom_message_forwarding:
++    invalid_search: 'Enter a search term with up to 100 characters.'
++    invalid_contact: 'Select a valid contact from this inbox.'
++    unsupported_message: 'This message cannot be forwarded.'
++    unavailable_destination: 'This inbox cannot send to the selected conversation at this time.'
++    could_not_forward: 'The message could not be forwarded.'
+   instagram:
+     no_accounts: 'No Instagram accounts were shared. Connect again and select an Instagram professional account.'
+     connection_expired: 'This Instagram connection has expired. Please start again.'
+diff --git a/config/routes.rb b/config/routes.rb
+index 9124088466..2ea37f9269 100644
+--- a/config/routes.rb
++++ b/config/routes.rb
+@@ -208,6 +208,7 @@ Rails.application.routes.draw do
+             scope module: :conversations do
+               resources :campaign_history, only: [:index] if ChatwootApp.enterprise?
+               resources :messages, only: [:index, :create, :destroy, :update] do
++                resource :forwarding, only: [:show, :create], controller: 'message_forwards'
+                 post :auto_translate, on: :collection if ChatwootApp.enterprise?
+                 member do
+                   post :translate

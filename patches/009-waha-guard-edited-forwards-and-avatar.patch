@@ -1,0 +1,222 @@
+diff --git a/app/javascript/dashboard/components-next/message/Message.vue b/app/javascript/dashboard/components-next/message/Message.vue
+index 74efee8ffa..89481ac887 100644
+--- a/app/javascript/dashboard/components-next/message/Message.vue
++++ b/app/javascript/dashboard/components-next/message/Message.vue
+@@ -438,21 +438,28 @@ const contextMenuEnabledOptions = computed(() => {
+     props.status === MESSAGE_STATUS.FAILED ||
+     props.status === MESSAGE_STATUS.PROGRESS;
+ 
++  const isApiInbox = inbox.value.channel_type === INBOX_TYPES.API;
++  const isWahaInbox =
++    isApiInbox && inbox.value.additional_attributes?.waha_integration === true;
++  const canForwardToContact =
++    isApiInbox &&
++    (isOutgoing || props.messageType === MESSAGE_TYPES.INCOMING) &&
++    props.contentType === CONTENT_TYPES.TEXT &&
++    !props.private &&
++    !isMessageDeleted.value &&
++    !isFailedOrProcessing &&
++    (hasText || hasAttachments) &&
++    props.attachments.every(attachment =>
++      FORWARDABLE_FILE_TYPES.includes(attachment.fileType)
++    );
++  const forwardingBlockedByEdit =
++    isWahaInbox && props.contentAttributes?.wahaEdited === true;
++
+   return {
+-    customForward:
+-      inbox.value.channel_type === INBOX_TYPES.API &&
+-      (isOutgoing || props.messageType === MESSAGE_TYPES.INCOMING) &&
+-      props.contentType === CONTENT_TYPES.TEXT &&
+-      !props.private &&
+-      !isMessageDeleted.value &&
+-      !isFailedOrProcessing &&
+-      (hasText || hasAttachments) &&
+-      props.attachments.every(attachment =>
+-        FORWARDABLE_FILE_TYPES.includes(attachment.fileType)
+-      ),
++    customForward: canForwardToContact && !forwardingBlockedByEdit,
++    wahaForwardBlocked: canForwardToContact && forwardingBlockedByEdit,
+     wahaEdit:
+-      inbox.value.channel_type === INBOX_TYPES.API &&
+-      inbox.value.additional_attributes?.waha_integration === true &&
++      isWahaInbox &&
+       isOutgoing &&
+       props.contentType === CONTENT_TYPES.TEXT &&
+       !props.private &&
+@@ -489,8 +496,6 @@ const contextMenuEnabledOptions = computed(() => {
+ });
+ 
+ const shouldRenderMessage = computed(() => {
+-  if (props.contentAttributes?.wahaEditEcho) return false;
+-
+   const hasAttachments = !!(props.attachments && props.attachments.length > 0);
+   const isEmailContentType = props.contentType === CONTENT_TYPES.INCOMING_EMAIL;
+   const isUnsupported = props.contentAttributes?.isUnsupported;
+diff --git a/app/javascript/dashboard/components-next/message/MessageList.vue b/app/javascript/dashboard/components-next/message/MessageList.vue
+index bfea5799c0..4cc12a0676 100644
+--- a/app/javascript/dashboard/components-next/message/MessageList.vue
++++ b/app/javascript/dashboard/components-next/message/MessageList.vue
+@@ -59,11 +59,13 @@ const allMessages = computed(() => {
+ const currentChat = useMapGetter('getSelectedChat');
+ 
+ const timeline = computed(() => {
+-  const messages = allMessages.value.map(message => ({
+-    key: `message-${message.id}`,
+-    createdAt: message.createdAt,
+-    message,
+-  }));
++  const messages = allMessages.value
++    .filter(message => !message.contentAttributes?.wahaEditEcho)
++    .map(message => ({
++      key: `message-${message.id}`,
++      createdAt: message.createdAt,
++      message,
++    }));
+   if (!props.campaignHistory.length) return messages;
+ 
+   return [
+diff --git a/app/javascript/dashboard/components-next/message/specs/MessageList.spec.js b/app/javascript/dashboard/components-next/message/specs/MessageList.spec.js
+new file mode 100644
+index 0000000000..20c62e71c6
+--- /dev/null
++++ b/app/javascript/dashboard/components-next/message/specs/MessageList.spec.js
+@@ -0,0 +1,40 @@
++import { shallowMount } from '@vue/test-utils';
++import Message from '../Message.vue';
++import MessageList from '../MessageList.vue';
++import { MESSAGE_TYPES } from '../constants';
++
++vi.mock('dashboard/composables/store.js', () => ({
++  useMapGetter: () => ({ value: null }),
++}));
++
++const outgoing = {
++  created_at: 120,
++  sender: { id: 7 },
++  message_type: MESSAGE_TYPES.OUTGOING,
++};
++
++describe('MessageList', () => {
++  it('does not group the original bubble with a hidden WAHA notification', async () => {
++    const original = { ...outgoing, id: 1, content: 'Oi teste' };
++    const echo = {
++      ...outgoing,
++      id: 2,
++      content_attributes: { waha_edit_echo: true },
++    };
++    const wrapper = shallowMount(MessageList, {
++      props: { currentUserId: 7, messages: [original, echo] },
++    });
++
++    const bubbles = () => wrapper.findAllComponents(Message);
++    expect(bubbles()).toHaveLength(1);
++    expect(bubbles()[0].props('groupWithNext')).toBe(false);
++
++    await wrapper.setProps({
++      messages: [original, { ...echo, content_attributes: {} }],
++    });
++
++    expect(bubbles()).toHaveLength(2);
++    expect(bubbles()[0].props('groupWithNext')).toBe(true);
++    wrapper.unmount();
++  });
++});
+diff --git a/app/javascript/dashboard/i18n/locale/en/conversation.json b/app/javascript/dashboard/i18n/locale/en/conversation.json
+index 49459f2bcc..94be215ff8 100644
+--- a/app/javascript/dashboard/i18n/locale/en/conversation.json
++++ b/app/javascript/dashboard/i18n/locale/en/conversation.json
+@@ -415,6 +415,7 @@
+     },
+     "CONTEXT_MENU": {
+       "CUSTOM_FORWARD": "Encaminhar",
++      "WAHA_FORWARD_BLOCKED": "O WhatsApp encaminharia o texto anterior à edição.",
+       "WAHA_EDIT": "Editar",
+       "COPY": "Copy",
+       "REPLY_TO": "Reply to this message",
+diff --git a/app/javascript/dashboard/modules/conversations/components/MessageContextMenu.vue b/app/javascript/dashboard/modules/conversations/components/MessageContextMenu.vue
+index 829f03599b..efee2ca49a 100644
+--- a/app/javascript/dashboard/modules/conversations/components/MessageContextMenu.vue
++++ b/app/javascript/dashboard/modules/conversations/components/MessageContextMenu.vue
+@@ -272,6 +272,15 @@ export default {
+           variant="icon"
+           @click.stop="handleForwardToContact"
+         />
++        <button
++          v-else-if="enabledOptions['wahaForwardBlocked']"
++          type="button"
++          disabled
++          class="flex w-full cursor-not-allowed flex-col items-start gap-0.5 rounded-md p-1 text-start text-xs text-n-slate-10"
++        >
++          <span>{{ $t('CONVERSATION.CONTEXT_MENU.CUSTOM_FORWARD') }}</span>
++          <span>{{ $t('CONVERSATION.CONTEXT_MENU.WAHA_FORWARD_BLOCKED') }}</span>
++        </button>
+         <MenuItem
+           v-if="enabledOptions['wahaEdit']"
+           :option="{
+diff --git a/app/javascript/dashboard/modules/conversations/components/specs/MessageContextMenu.spec.js b/app/javascript/dashboard/modules/conversations/components/specs/MessageContextMenu.spec.js
+index f5ede880f4..bbd4c2b31b 100644
+--- a/app/javascript/dashboard/modules/conversations/components/specs/MessageContextMenu.spec.js
++++ b/app/javascript/dashboard/modules/conversations/components/specs/MessageContextMenu.spec.js
+@@ -63,6 +63,16 @@ describe('MessageContextMenu', () => {
+     wrapper.unmount();
+   });
+ 
++  it('explains why WAHA forwarding is disabled without preventing editing', () => {
++    const wrapper = mountMenu({ wahaForwardBlocked: true, wahaEdit: true });
++    const forward = wrapper.get('button[disabled]');
++
++    expect(forward.text()).toContain('O WhatsApp encaminharia o texto anterior à edição.');
++    expect(menuItem(wrapper, 'Encaminhar')).toBeUndefined();
++    expect(menuItem(wrapper, 'Editar')).toBeDefined();
++    wrapper.unmount();
++  });
++
+   it('offers forward email first and emits it on click', async () => {
+     const wrapper = mountMenu({ forwardEmail: true, copy: true });
+     const labels = wrapper.findAll('.menu').map(item => item.text());
+diff --git a/app/services/integrations/waha/message_actions.rb b/app/services/integrations/waha/message_actions.rb
+index 92df0704ad..a2c8d3692a 100644
+--- a/app/services/integrations/waha/message_actions.rb
++++ b/app/services/integrations/waha/message_actions.rb
+@@ -8,6 +8,8 @@ class Integrations::Waha::MessageActions
+   end
+ 
+   def forward(contact)
++    raise Integrations::Waha::Error, :edited_forward_unsupported if @message.content_attributes['waha_edited'] == true
++
+     chat_id = contact.custom_attributes[CONTACT_CHAT_ID]
+     raise Integrations::Waha::Error, :contact_not_linked unless chat_id.is_a?(String) && CHAT_ID_FORMAT.match?(chat_id)
+ 
+diff --git a/config/locales/en.yml b/config/locales/en.yml
+index 6517be7879..c7c2638503 100644
+--- a/config/locales/en.yml
++++ b/config/locales/en.yml
+@@ -45,6 +45,7 @@ en:
+     multiple_message_ids: 'This message has multiple WhatsApp parts and cannot be sent as a single forward.'
+     contact_not_linked: 'This contact does not have a WhatsApp chat ID in the selected inbox.'
+     message_not_editable: 'Only sent WhatsApp text messages can be edited.'
++    edited_forward_unsupported: 'This edited message cannot be forwarded: WhatsApp would send the previous text.'
+     invalid_edit_text: 'Enter a valid replacement message.'
+     original_message_unreadable: 'Could not read the original WhatsApp message. No edit was sent.'
+     original_message_changed: 'The WhatsApp text does not match the original in Chatwoot. No edit was sent.'
+diff --git a/spec/services/integrations/waha/message_actions_spec.rb b/spec/services/integrations/waha/message_actions_spec.rb
+index 50a44d8715..52bd0da8ae 100644
+--- a/spec/services/integrations/waha/message_actions_spec.rb
++++ b/spec/services/integrations/waha/message_actions_spec.rb
+@@ -19,6 +19,15 @@ RSpec.describe Integrations::Waha::MessageActions do
+     )
+   end
+ 
++  it 'does not ask WAHA to forward an edited message' do
++    message.update!(content_attributes: { waha_edited: true })
++    contact = build(:contact, custom_attributes: { waha_whatsapp_chat_id: '15550002222@c.us' })
++
++    expect(Integrations::Waha::Transport).not_to receive(:request)
++    expect { described_class.new(message).forward(contact) }
++      .to raise_error(Integrations::Waha::Error, I18n.t('custom_waha.edited_forward_unsupported'))
++  end
++
+   it 'preserves the exact original WhatsApp author line across edits and keeps it out of Chatwoot' do
+     # The label on the wire can differ from the agent's current profile name.
+     header = "*Nome anterior*:\n"

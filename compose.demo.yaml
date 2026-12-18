@@ -1,0 +1,79 @@
+name: chatwoot-custom-demo
+
+# Change only this tag to try another official release.
+x-chatwoot-base: &chatwoot-base chatwoot/chatwoot:v4.20.1
+
+x-chatwoot: &chatwoot
+  image: ${DEMO_IMAGE:-chatwoot-custom-patches:local-demo}
+  pull_policy: never
+  environment:
+    RAILS_ENV: production
+    NODE_ENV: production
+    INSTALLATION_ENV: docker
+    FRONTEND_URL: http://localhost:${DEMO_PORT:-18099}
+    FORCE_SSL: 'false'
+    DISABLE_TELEMETRY: 'true'
+    SECRET_KEY_BASE: ${DEMO_SECRET_KEY_BASE:?Set a local demo secret in .env}
+    POSTGRES_HOST: postgres
+    POSTGRES_USERNAME: postgres
+    POSTGRES_PASSWORD: local-demo-only
+    POSTGRES_DATABASE: chatwoot_demo
+    REDIS_URL: redis://redis:6379
+  volumes:
+    - storage:/app/storage
+
+services:
+  rails:
+    <<: *chatwoot
+    pull_policy: build
+    build:
+      context: "${CHATWOOT_CUSTOM_CONTEXT:-.}"
+      dockerfile: Dockerfile
+      args:
+        CHATWOOT_BASE: *chatwoot-base
+    depends_on:
+      db-prepare:
+        condition: service_completed_successfully
+    entrypoint: docker/entrypoints/rails.sh
+    command: [bundle, exec, rails, s, -p, '3000', -b, 0.0.0.0]
+    ports:
+      - "127.0.0.1:${DEMO_PORT:-18099}:3000"
+
+  sidekiq:
+    <<: *chatwoot
+    depends_on:
+      db-prepare:
+        condition: service_completed_successfully
+    command: [bundle, exec, sidekiq, -C, config/sidekiq.yml]
+
+  db-prepare:
+    <<: *chatwoot
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_started
+    command: [bundle, exec, rails, db:chatwoot_prepare]
+
+  postgres:
+    image: pgvector/pgvector:pg15
+    environment:
+      POSTGRES_PASSWORD: local-demo-only
+      POSTGRES_DB: chatwoot_demo
+    healthcheck:
+      test: [CMD, pg_isready, -U, postgres, -d, chatwoot_demo]
+      interval: 2s
+      timeout: 5s
+      retries: 20
+    volumes:
+      - postgres:/var/lib/postgresql/data
+
+  redis:
+    image: redis:7
+    volumes:
+      - redis:/data
+
+volumes:
+  storage:
+  postgres:
+  redis:

@@ -1,0 +1,959 @@
+diff --git a/app/controllers/api/v1/accounts/conversations/message_forwards_controller.rb b/app/controllers/api/v1/accounts/conversations/message_forwards_controller.rb
+index 135c17311f..7050b4b691 100644
+--- a/app/controllers/api/v1/accounts/conversations/message_forwards_controller.rb
++++ b/app/controllers/api/v1/accounts/conversations/message_forwards_controller.rb
+@@ -18,19 +18,12 @@ class Api::V1::Accounts::Conversations::MessageForwardsController < Api::V1::Acc
+     return render_forwarding_error(:invalid_contact) unless id.is_a?(Integer) && id.positive?
+ 
+     recipient = recipients.find(id)
+-    destination = recipient.with_lock do
+-      conversation = recipient.conversations.where(account_id: Current.account.id).order(last_activity_at: :desc, id: :desc).first ||
+-                     recipient.conversations.build(account: Current.account, inbox: @conversation.inbox, contact: recipient.contact)
+-      authorize conversation, :show?
+-      next unless conversation.can_reply?
+-
+-      conversation.save! if conversation.new_record?
+-      @forwarder.perform(user: Current.user, conversation: conversation)
+-      conversation
+-    end
++    destination = forward_natively? ? forward_through_waha(recipient) : forward_copy(recipient)
+     return render_forwarding_error(:unavailable_destination) unless destination
+ 
+     render json: { conversation_id: destination.display_id }, status: :created
++  rescue Integrations::Waha::Error => e
++    render_could_not_create_error(e.message)
+   rescue ActiveRecord::RecordInvalid
+     render_forwarding_error(:could_not_forward)
+   end
+@@ -41,13 +34,50 @@ class Api::V1::Accounts::Conversations::MessageForwardsController < Api::V1::Acc
+     raise Pundit::NotAuthorizedError unless Current.user.is_a?(User) && @conversation.inbox.api?
+ 
+     authorize @conversation.inbox, :show?
+-    source = @conversation.messages.find(params[:message_id])
+-    @forwarder = Messages::ForwardToContactService.new(source)
++    @source = @conversation.messages.find(params[:message_id])
++    @forwarder = Messages::ForwardToContactService.new(@source)
+     render_forwarding_error(:unsupported_message) unless @forwarder.eligible?
+   end
+ 
++  def forward_natively?
++    @conversation.inbox.channel.waha_integration == true
++  end
++
++  def forward_through_waha(recipient)
++    conversation = authorized_destination(recipient)
++    return unless conversation.can_reply?
++
++    Integrations::Waha::MessageActions.new(@source).forward(recipient.contact)
++    conversation
++  end
++
++  def forward_copy(recipient)
++    recipient.with_lock do
++      conversation = authorized_destination(recipient)
++      next unless conversation.can_reply?
++
++      conversation.save! if conversation.new_record?
++      @forwarder.perform(user: Current.user, conversation: conversation)
++      conversation
++    end
++  end
++
++  def authorized_destination(recipient)
++    inbox = @conversation.inbox
++    conversations = recipient.conversations.where(account_id: Current.account.id, inbox_id: inbox.id)
++    conversation = conversations.order(last_activity_at: :desc, id: :desc).first ||
++                   recipient.conversations.build(account: Current.account, inbox: inbox, contact: recipient.contact)
++    authorize conversation, :show?
++    conversation
++  end
++
+   def recipients
+-    @conversation.inbox.contact_inboxes.joins(:contact).merge(Current.account.contacts.where(blocked: false))
++    scope = @conversation.inbox.contact_inboxes.joins(:contact).merge(Current.account.contacts.where(blocked: false))
++    return scope unless forward_natively?
++
++    chat_id = Arel::Nodes::NamedFunction.new('jsonb_extract_path_text', [Contact.arel_table[:custom_attributes],
++                                                                       Arel::Nodes.build_quoted(Integrations::Waha::MessageActions::CONTACT_CHAT_ID)])
++    scope.where(chat_id.not_eq(nil).and(chat_id.not_eq('')))
+   end
+ 
+   def matching_contacts(query)
+diff --git a/app/controllers/api/v1/accounts/conversations/waha_edits_controller.rb b/app/controllers/api/v1/accounts/conversations/waha_edits_controller.rb
+new file mode 100644
+index 0000000000..26330ae718
+--- /dev/null
++++ b/app/controllers/api/v1/accounts/conversations/waha_edits_controller.rb
+@@ -0,0 +1,30 @@
++class Api::V1::Accounts::Conversations::WahaEditsController < Api::V1::Accounts::Conversations::BaseController
++  MAX_TEXT_LENGTH = 150_000
++
++  def update
++    channel = @conversation.inbox.channel
++    raise Pundit::NotAuthorizedError unless Current.user.is_a?(User) && @conversation.inbox.api? && channel.waha_integration == true
++
++    authorize @conversation.inbox, :show?
++    message = @conversation.messages.find(params[:message_id])
++    text = params[:text]
++    return render_could_not_create_error(I18n.t('custom_waha.invalid_edit_text')) unless valid_text?(text)
++    return render_could_not_create_error(I18n.t('custom_waha.message_not_editable')) unless editable?(message)
++
++    Integrations::Waha::MessageActions.new(message).edit(text)
++    head :no_content
++  rescue Integrations::Waha::Error => e
++    render_could_not_create_error(e.message)
++  end
++
++  private
++
++  def valid_text?(text)
++    text.is_a?(String) && text.present? && text.length <= MAX_TEXT_LENGTH
++  end
++
++  def editable?(message)
++    message.outgoing? && message.text? && !message.private? && !message.deleted && !message.failed? && message.content.present? &&
++      message.attachments.none?
++  end
++end
+diff --git a/app/controllers/api/v1/accounts/inboxes_controller.rb b/app/controllers/api/v1/accounts/inboxes_controller.rb
+index ebb8ea001f..23ca723a32 100644
+--- a/app/controllers/api/v1/accounts/inboxes_controller.rb
++++ b/app/controllers/api/v1/accounts/inboxes_controller.rb
+@@ -18,6 +18,17 @@ class Api::V1::Accounts::InboxesController < Api::V1::Accounts::BaseController
+ 
+   def show; end
+ 
++  def test_datasette
++    raise Pundit::NotAuthorizedError unless @inbox.api?
++
++    settings = params.permit(:datasette_url, :webhook_url)
++    connection = Integrations::Waha::Connection.new(@inbox, datasette_url: settings[:datasette_url], webhook_url: settings[:webhook_url])
++    Integrations::Waha::MessageMapping.new(connection).test!
++    head :no_content
++  rescue Integrations::Waha::Error => e
++    render_could_not_create_error(e.message)
++  end
++
+   # Deprecated: This API will be removed in 2.7.0
+   def assignable_agents
+     @assignable_agents = @inbox.assignable_agents
+diff --git a/app/javascript/dashboard/api/inbox/message.js b/app/javascript/dashboard/api/inbox/message.js
+index 9250daa7c8..675d6c1fa9 100644
+--- a/app/javascript/dashboard/api/inbox/message.js
++++ b/app/javascript/dashboard/api/inbox/message.js
+@@ -116,6 +116,13 @@ class MessageApi extends ApiClient {
+     );
+   }
+ 
++  editWahaMessage(conversationId, messageId, text) {
++    return axios.patch(
++      `${this.url}/${conversationId}/messages/${messageId}/waha_edit`,
++      { text }
++    );
++  }
++
+   forwardToContact(conversationId, messageId, contactInboxId) {
+     return axios.post(
+       `${this.url}/${conversationId}/messages/${messageId}/forwarding`,
+diff --git a/app/javascript/dashboard/api/inboxes.js b/app/javascript/dashboard/api/inboxes.js
+index ab40adbc64..03e78deaaa 100644
+--- a/app/javascript/dashboard/api/inboxes.js
++++ b/app/javascript/dashboard/api/inboxes.js
+@@ -19,6 +19,13 @@ class Inboxes extends CacheEnabledApiClient {
+     return axios.delete(`${this.url}/${inboxId}/avatar`);
+   }
+ 
++  testDatasette(inboxId, datasetteUrl, webhookUrl) {
++    return axios.post(`${this.url}/${inboxId}/test_datasette`, {
++      datasette_url: datasetteUrl,
++      webhook_url: webhookUrl,
++    });
++  }
++
+   getAgentBot(inboxId) {
+     return axios.get(`${this.url}/${inboxId}/agent_bot`);
+   }
+diff --git a/app/javascript/dashboard/components-next/message/Message.vue b/app/javascript/dashboard/components-next/message/Message.vue
+index ab63a0dcd2..894af9d009 100644
+--- a/app/javascript/dashboard/components-next/message/Message.vue
++++ b/app/javascript/dashboard/components-next/message/Message.vue
+@@ -48,6 +48,7 @@ import WhatsappReferral from './bubbles/Text/WhatsappReferral.vue';
+ import MessageError from './MessageError.vue';
+ import ForwardEmailPanel from './forward/ForwardEmailPanel.vue';
+ import ForwardToContactDialog from './forward/ForwardToContactDialog.vue';
++import EditWahaMessageDialog from './forward/EditWahaMessageDialog.vue';
+ import ForwardedEmailBanner from './forward/ForwardedEmailBanner.vue';
+ import ContextMenu from 'dashboard/modules/conversations/components/MessageContextMenu.vue';
+ import { useBranding } from 'shared/composables/useBranding';
+@@ -152,6 +153,7 @@ const showBackgroundHighlight = ref(false);
+ const showContextMenu = ref(false);
+ const showForwardEmail = ref(false);
+ const showForwardToContact = ref(false);
++const showWahaEdit = ref(false);
+ const forwardEmailPosition = ref({});
+ const { t } = useI18n();
+ const route = useRoute();
+@@ -448,6 +450,16 @@ const contextMenuEnabledOptions = computed(() => {
+       props.attachments.every(attachment =>
+         FORWARDABLE_FILE_TYPES.includes(attachment.fileType)
+       ),
++    wahaEdit:
++      inbox.value.channel_type === INBOX_TYPES.API &&
++      inbox.value.additional_attributes?.waha_integration === true &&
++      isOutgoing &&
++      props.contentType === CONTENT_TYPES.TEXT &&
++      !props.private &&
++      !isMessageDeleted.value &&
++      !isFailedOrProcessing &&
++      hasText &&
++      !hasAttachments,
+     copy: hasText,
+     delete:
+       (hasText || hasAttachments) &&
+@@ -526,6 +538,8 @@ function closeContextMenu() {
+ 
+ function goToForwardedConversation(conversationId) {
+   useAlert(t('CONVERSATION.CUSTOM_FORWARDING.SUCCESS'));
++  if (!conversationId || conversationId === props.conversationId) return;
++
+   router.push({
+     name: 'inbox_conversation',
+     params: {
+@@ -701,6 +715,14 @@ provideMessageContext({
+         @reply-to="handleReplyTo"
+         @forward-email="openForwardEmail"
+         @forward-to-contact="showForwardToContact = true"
++        @edit-waha-message="showWahaEdit = true"
++      />
++      <EditWahaMessageDialog
++        v-if="showWahaEdit"
++        :conversation-id="conversationId"
++        :message-id="id"
++        :content="content"
++        @close="showWahaEdit = false"
+       />
+       <ForwardToContactDialog
+         v-if="showForwardToContact"
+diff --git a/app/javascript/dashboard/components-next/message/forward/EditWahaMessageDialog.vue b/app/javascript/dashboard/components-next/message/forward/EditWahaMessageDialog.vue
+new file mode 100644
+index 0000000000..2175b8ff1a
+--- /dev/null
++++ b/app/javascript/dashboard/components-next/message/forward/EditWahaMessageDialog.vue
+@@ -0,0 +1,71 @@
++<script setup>
++import { onMounted, ref, useTemplateRef } from 'vue';
++import { useI18n } from 'vue-i18n';
++import MessageAPI from 'dashboard/api/inbox/message';
++import { useAlert } from 'dashboard/composables';
++import Dialog from 'dashboard/components-next/dialog/Dialog.vue';
++
++const props = defineProps({
++  conversationId: { type: Number, required: true },
++  messageId: { type: Number, required: true },
++  content: { type: String, required: true },
++});
++const emit = defineEmits(['close']);
++const { t } = useI18n();
++const dialog = useTemplateRef('dialog');
++const text = ref(props.content);
++const saving = ref(false);
++const errorMessage = ref('');
++
++onMounted(() => dialog.value.open());
++
++async function save() {
++  if (saving.value || !text.value.trim() || text.value === props.content)
++    return;
++
++  saving.value = true;
++  errorMessage.value = '';
++  try {
++    await MessageAPI.editWahaMessage(
++      props.conversationId,
++      props.messageId,
++      text.value
++    );
++    useAlert(t('CONVERSATION.CUSTOM_FORWARDING.EDIT_SUCCESS'));
++    dialog.value.close();
++  } catch (error) {
++    errorMessage.value =
++      error.response?.data?.error ||
++      t('CONVERSATION.CUSTOM_FORWARDING.EDIT_ERROR');
++  } finally {
++    saving.value = false;
++  }
++}
++</script>
++
++<template>
++  <Dialog
++    ref="dialog"
++    width="sm"
++    :title="t('CONVERSATION.CONTEXT_MENU.WAHA_EDIT')"
++    :confirm-button-label="t('CONVERSATION.CUSTOM_FORWARDING.EDIT_SAVE')"
++    :disable-confirm-button="saving || !text.trim() || text === content"
++    :disable-close="saving"
++    :is-loading="saving"
++    @confirm="save"
++    @close="emit('close')"
++  >
++    <label class="flex flex-col gap-2 text-sm text-n-slate-12">
++      {{ t('CONVERSATION.CUSTOM_FORWARDING.EDIT_TEXT') }}
++      <textarea
++        v-model="text"
++        rows="5"
++        :disabled="saving"
++        class="w-full rounded-md bg-n-alpha-2 p-2 text-n-slate-12"
++      />
++    </label>
++    <p v-if="errorMessage" class="text-sm text-n-ruby-9" role="alert">
++      {{ errorMessage }}
++    </p>
++  </Dialog>
++</template>
+diff --git a/app/javascript/dashboard/components-next/message/forward/ForwardToContactDialog.vue b/app/javascript/dashboard/components-next/message/forward/ForwardToContactDialog.vue
+index afd3933752..d93d05ddc4 100644
+--- a/app/javascript/dashboard/components-next/message/forward/ForwardToContactDialog.vue
++++ b/app/javascript/dashboard/components-next/message/forward/ForwardToContactDialog.vue
+@@ -7,14 +7,14 @@ import { useAbortableRequest } from 'dashboard/composables/useAbortableRequest';
+ import Dialog from 'dashboard/components-next/dialog/Dialog.vue';
+ import Input from 'dashboard/components-next/input/Input.vue';
+ 
+-const SEARCH_DEBOUNCE_MS = 250;
+-const SEARCH_MAX_LENGTH = 100;
+-
+ const props = defineProps({
+   conversationId: { type: Number, required: true },
+   messageId: { type: Number, required: true },
+ });
+ const emit = defineEmits(['close', 'forwarded']);
++
++const SEARCH_DEBOUNCE_MS = 250;
++const SEARCH_MAX_LENGTH = 100;
+ const { t } = useI18n();
+ const dialog = useTemplateRef('dialog');
+ const search = ref('');
+@@ -24,7 +24,7 @@ const more = ref(false);
+ const loading = ref(true);
+ const sending = ref(false);
+ const loadError = ref(false);
+-const sendError = ref(false);
++const sendError = ref('');
+ const { run, abort } = useAbortableRequest();
+ 
+ async function loadContacts() {
+@@ -51,7 +51,7 @@ async function forwardMessage() {
+   if (!selectedId.value || sending.value) return;
+ 
+   sending.value = true;
+-  sendError.value = false;
++  sendError.value = '';
+   let response;
+   try {
+     response = await MessageAPI.forwardToContact(
+@@ -59,8 +59,10 @@ async function forwardMessage() {
+       props.messageId,
+       selectedId.value
+     );
+-  } catch {
+-    sendError.value = true;
++  } catch (error) {
++    sendError.value =
++      error.response?.data?.error ||
++      t('CONVERSATION.CUSTOM_FORWARDING.SEND_ERROR');
+     return;
+   } finally {
+     sending.value = false;
+@@ -74,7 +76,7 @@ watch(search, () => {
+   selectedId.value = null;
+   loading.value = true;
+   loadError.value = false;
+-  sendError.value = false;
++  sendError.value = '';
+ });
+ watchDebounced(search, loadContacts, { debounce: SEARCH_DEBOUNCE_MS });
+ onMounted(() => {
+@@ -129,7 +131,9 @@ onMounted(() => {
+           :disabled="sending"
+         />
+         <span class="flex flex-col min-w-0">
+-          <span class="truncate text-sm text-n-slate-12">{{ contact.name }}</span>
++          <span class="truncate text-sm text-n-slate-12">{{
++            contact.name
++          }}</span>
+           <span v-if="contact.phone_number" class="text-xs text-n-slate-11">
+             {{ contact.phone_number }}
+           </span>
+@@ -140,7 +144,7 @@ onMounted(() => {
+       </p>
+     </fieldset>
+     <p v-if="sendError" class="text-sm text-n-ruby-9" role="alert">
+-      {{ t('CONVERSATION.CUSTOM_FORWARDING.SEND_ERROR') }}
++      {{ sendError }}
+     </p>
+   </Dialog>
+ </template>
+diff --git a/app/javascript/dashboard/i18n/locale/en/conversation.json b/app/javascript/dashboard/i18n/locale/en/conversation.json
+index 492e1ffb04..49459f2bcc 100644
+--- a/app/javascript/dashboard/i18n/locale/en/conversation.json
++++ b/app/javascript/dashboard/i18n/locale/en/conversation.json
+@@ -407,10 +407,15 @@
+       "MORE": "Search by name or phone number to narrow the list.",
+       "LOAD_ERROR": "Could not load contacts for this message.",
+       "SEND_ERROR": "Could not confirm the forward. Check the destination before trying again.",
+-      "SUCCESS": "Message forwarded."
++      "SUCCESS": "Message forwarded.",
++      "EDIT_TEXT": "Message text",
++      "EDIT_SAVE": "Save",
++      "EDIT_SUCCESS": "Message edited.",
++      "EDIT_ERROR": "Could not confirm the edit. Check WhatsApp before trying again."
+     },
+     "CONTEXT_MENU": {
+       "CUSTOM_FORWARD": "Encaminhar",
++      "WAHA_EDIT": "Editar",
+       "COPY": "Copy",
+       "REPLY_TO": "Reply to this message",
+       "FORWARD_EMAIL": "Forward email",
+diff --git a/app/javascript/dashboard/i18n/locale/en/inboxMgmt.json b/app/javascript/dashboard/i18n/locale/en/inboxMgmt.json
+index 1a7c0a6a57..3e1ad0a88e 100644
+--- a/app/javascript/dashboard/i18n/locale/en/inboxMgmt.json
++++ b/app/javascript/dashboard/i18n/locale/en/inboxMgmt.json
+@@ -1232,6 +1232,9 @@
+       "DATASETTE_URL": "URL do Datasette",
+       "DATASETTE_URL_PLACEHOLDER": "http://waha-datasette:8001",
+       "DATASETTE_URL_REQUIRED": "Enter the Datasette base URL.",
++      "DATASETTE_TEST": "Testar",
++      "DATASETTE_TEST_SUCCESS": "Datasette is reachable and the inbox is linked.",
++      "DATASETTE_TEST_ERROR": "Could not test the Datasette connection.",
+       "MESSENGER_HEADING": "Messenger Script",
+       "MESSENGER_SUB_HEAD": "Place this button inside your body tag",
+       "ALLOWED_DOMAINS": {
+diff --git a/app/javascript/dashboard/modules/conversations/components/MessageContextMenu.vue b/app/javascript/dashboard/modules/conversations/components/MessageContextMenu.vue
+index 8f09ffcef8..829f03599b 100644
+--- a/app/javascript/dashboard/modules/conversations/components/MessageContextMenu.vue
++++ b/app/javascript/dashboard/modules/conversations/components/MessageContextMenu.vue
+@@ -47,7 +47,14 @@ export default {
+       default: false,
+     },
+   },
+-  emits: ['open', 'close', 'replyTo', 'forwardEmail', 'forwardToContact'],
++  emits: [
++    'open',
++    'close',
++    'replyTo',
++    'forwardEmail',
++    'forwardToContact',
++    'editWahaMessage',
++  ],
+   setup() {
+     const { getPlainText } = useMessageFormatter();
+ 
+@@ -140,6 +147,10 @@ export default {
+       this.$emit('forwardToContact');
+       this.handleClose();
+     },
++    handleEditWahaMessage() {
++      this.$emit('editWahaMessage');
++      this.handleClose();
++    },
+     handleReplyTo() {
+       this.$emit('replyTo', this.message);
+       this.handleClose();
+@@ -261,6 +272,15 @@ export default {
+           variant="icon"
+           @click.stop="handleForwardToContact"
+         />
++        <MenuItem
++          v-if="enabledOptions['wahaEdit']"
++          :option="{
++            icon: 'edit',
++            label: $t('CONVERSATION.CONTEXT_MENU.WAHA_EDIT'),
++          }"
++          variant="icon"
++          @click.stop="handleEditWahaMessage"
++        />
+         <hr />
+         <MenuItem
+           v-if="enabledOptions['copyLink']"
+diff --git a/app/javascript/dashboard/modules/conversations/components/specs/MessageContextMenu.spec.js b/app/javascript/dashboard/modules/conversations/components/specs/MessageContextMenu.spec.js
+index afc1daeee1..f5ede880f4 100644
+--- a/app/javascript/dashboard/modules/conversations/components/specs/MessageContextMenu.spec.js
++++ b/app/javascript/dashboard/modules/conversations/components/specs/MessageContextMenu.spec.js
+@@ -49,6 +49,20 @@ describe('MessageContextMenu', () => {
+     wrapper.unmount();
+   });
+ 
++  it('shows WAHA editing next to forwarding only when eligible', async () => {
++    const wrapper = mountMenu({ customForward: true, wahaEdit: true });
++    const labels = wrapper.findAll('.menu').map(item => item.text());
++    expect(labels.slice(0, 2)).toEqual(['Encaminhar', 'Editar']);
++
++    await menuItem(wrapper, 'Editar').trigger('click');
++    expect(wrapper.emitted('editWahaMessage')).toHaveLength(1);
++    expect(wrapper.emitted('close')).toHaveLength(1);
++
++    await wrapper.setProps({ enabledOptions: { customForward: true } });
++    expect(menuItem(wrapper, 'Editar')).toBeUndefined();
++    wrapper.unmount();
++  });
++
+   it('offers forward email first and emits it on click', async () => {
+     const wrapper = mountMenu({ forwardEmail: true, copy: true });
+     const labels = wrapper.findAll('.menu').map(item => item.text());
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/inbox/Settings.vue b/app/javascript/dashboard/routes/dashboard/settings/inbox/Settings.vue
+index fdbd49dc52..916b0ba6fb 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/inbox/Settings.vue
++++ b/app/javascript/dashboard/routes/dashboard/settings/inbox/Settings.vue
+@@ -22,6 +22,7 @@ import MicrosoftReauthorize from './channels/microsoft/Reauthorize.vue';
+ import GoogleReauthorize from './channels/google/Reauthorize.vue';
+ import WhatsappReauthorize from './channels/whatsapp/Reauthorize.vue';
+ import InboxHealthAPI from 'dashboard/api/inboxHealth';
++import InboxesAPI from 'dashboard/api/inboxes';
+ import PreChatFormSettings from './PreChatForm/Settings.vue';
+ import WeeklyAvailability from './components/WeeklyAvailability.vue';
+ import GreetingsEditor from 'shared/components/GreetingsEditor.vue';
+@@ -123,6 +124,7 @@ export default {
+       webhookUrl: '',
+       wahaIntegration: false,
+       datasetteUrl: '',
++      testingDatasette: false,
+       channelWelcomeTitle: '',
+       channelWelcomeTagline: '',
+       selectedFeatureFlags: [],
+@@ -702,6 +704,26 @@ export default {
+       const tabIndex = this.tabs.findIndex(tab => tab.key === tabParam);
+       this.selectedTabIndex = tabIndex === -1 ? 0 : tabIndex;
+     },
++    async testDatasette() {
++      if (this.testingDatasette || !this.datasetteUrl.trim()) return;
++
++      this.testingDatasette = true;
++      try {
++        await InboxesAPI.testDatasette(
++          this.currentInboxId,
++          this.datasetteUrl.trim(),
++          this.webhookUrl.trim()
++        );
++        useAlert(this.$t('INBOX_MGMT.SETTINGS_POPUP.DATASETTE_TEST_SUCCESS'));
++      } catch (error) {
++        useAlert(
++          error.response?.data?.error ||
++            this.$t('INBOX_MGMT.SETTINGS_POPUP.DATASETTE_TEST_ERROR')
++        );
++      } finally {
++        this.testingDatasette = false;
++      }
++    },
+     async updateInbox() {
+       const bubbleSettings = {
+         position: this.widgetBubblePosition,
+@@ -1024,22 +1046,35 @@ export default {
+               <Checkbox v-model="wahaIntegration" />
+               {{ $t('INBOX_MGMT.SETTINGS_POPUP.WAHA_INTEGRATION') }}
+             </label>
+-            <NextInput
++            <div
+               v-if="isAPIInbox && wahaIntegration"
+-              v-model="datasetteUrl"
+-              class="mb-4"
+-              :label="$t('INBOX_MGMT.SETTINGS_POPUP.DATASETTE_URL')"
+-              :placeholder="
+-                $t('INBOX_MGMT.SETTINGS_POPUP.DATASETTE_URL_PLACEHOLDER')
+-              "
+-              :message="
+-                v$.datasetteUrl.$error
+-                  ? $t('INBOX_MGMT.SETTINGS_POPUP.DATASETTE_URL_REQUIRED')
+-                  : ''
+-              "
+-              message-type="error"
+-              @blur="v$.datasetteUrl.$touch"
+-            />
++              class="flex items-end gap-2 mb-4"
++            >
++              <NextInput
++                v-model="datasetteUrl"
++                class="flex-1"
++                :label="$t('INBOX_MGMT.SETTINGS_POPUP.DATASETTE_URL')"
++                :placeholder="
++                  $t('INBOX_MGMT.SETTINGS_POPUP.DATASETTE_URL_PLACEHOLDER')
++                "
++                :message="
++                  v$.datasetteUrl.$error
++                    ? $t('INBOX_MGMT.SETTINGS_POPUP.DATASETTE_URL_REQUIRED')
++                    : ''
++                "
++                message-type="error"
++                @blur="v$.datasetteUrl.$touch"
++              />
++              <NextButton
++                type="button"
++                faded
++                slate
++                :label="$t('INBOX_MGMT.SETTINGS_POPUP.DATASETTE_TEST')"
++                :is-loading="testingDatasette"
++                :disabled="v$.datasetteUrl.$invalid || testingDatasette"
++                @click="testDatasette"
++              />
++            </div>
+ 
+             <SettingsFieldSection
+               v-if="isAPIInbox && inbox.secret"
+diff --git a/app/listeners/webhook_listener.rb b/app/listeners/webhook_listener.rb
+index bb44649dd6..b3353cb473 100644
+--- a/app/listeners/webhook_listener.rb
++++ b/app/listeners/webhook_listener.rb
+@@ -39,7 +39,9 @@ class WebhookListener < BaseListener
+     return unless message.webhook_sendable?
+ 
+     payload = message.webhook_data.merge(event: __method__.to_s)
+-    deliver_webhook_payloads(payload, inbox)
++    deliver_account_webhooks(payload, inbox.account)
++    # WAHA already applied this edit. Do not echo it to the same API inbox.
++    deliver_api_inbox_webhooks(payload, inbox) unless event.data[:waha_native_edit]
+   end
+ 
+   def webwidget_triggered(event)
+diff --git a/app/models/message.rb b/app/models/message.rb
+index 069e15d53b..f0e6554b2e 100644
+--- a/app/models/message.rb
++++ b/app/models/message.rb
+@@ -85,6 +85,7 @@ class Message < ApplicationRecord
+   attr_accessor :echo_id
+   # Transient flag used to skip waiting_since clearing for specific bot/system messages.
+   attr_accessor :preserve_waiting_since
++  attr_accessor :waha_native_edit
+ 
+   enum :message_type, { incoming: 0, outgoing: 1, activity: 2, template: 3 }
+   enum :content_type, {
+@@ -267,8 +268,9 @@ class Message < ApplicationRecord
+   end
+ 
+   def send_update_event
+-    Rails.configuration.dispatcher.dispatch(MESSAGE_UPDATED, Time.zone.now, message: self, performed_by: Current.executed_by,
+-                                                                            previous_changes: previous_changes)
++    event_data = { message: self, performed_by: Current.executed_by, previous_changes: previous_changes }
++    event_data[:waha_native_edit] = true if waha_native_edit
++    Rails.configuration.dispatcher.dispatch(MESSAGE_UPDATED, Time.zone.now, event_data)
+   end
+ 
+   def should_index?
+diff --git a/app/policies/inbox_policy.rb b/app/policies/inbox_policy.rb
+index 1b6924931a..b7211a9c64 100644
+--- a/app/policies/inbox_policy.rb
++++ b/app/policies/inbox_policy.rb
+@@ -50,6 +50,10 @@ class InboxPolicy < ApplicationPolicy
+     @account_user.administrator?
+   end
+ 
++  def test_datasette?
++    update?
++  end
++
+   def destroy?
+     @account_user.administrator?
+   end
+diff --git a/app/services/integrations/waha/connection.rb b/app/services/integrations/waha/connection.rb
+new file mode 100644
+index 0000000000..c1055cdb2c
+--- /dev/null
++++ b/app/services/integrations/waha/connection.rb
+@@ -0,0 +1,51 @@
++class Integrations::Waha::Connection
++  WEBHOOK_PATH = %r{\A(?<prefix>(?:/[A-Za-z0-9_.-]+)*)/webhooks/chatwoot/(?<session>[A-Za-z0-9_.-]+)/(?<app_id>[A-Za-z0-9_-]+)/?\z}
++
++  attr_reader :inbox, :session, :app_id
++
++  def initialize(inbox, datasette_url: inbox.channel.datasette_url, webhook_url: inbox.channel.webhook_url)
++    @inbox = inbox
++    @datasette = parse_endpoint(datasette_url)
++    @webhook = parse_endpoint(webhook_url, allow_query: true)
++    match = WEBHOOK_PATH.match(@webhook.path)
++    raise Integrations::Waha::Error, :invalid_webhook unless match
++
++    @session = match[:session]
++    @app_id = match[:app_id]
++    @waha_prefix = match[:prefix]
++  end
++
++  def datasette_uri(sql:)
++    uri = @datasette.dup
++    uri.path = "#{uri.path.chomp('/')}/waha.json"
++    uri.query = URI.encode_www_form(sql: sql, _shape: 'array')
++    uri
++  end
++
++  def waha_request(path, verb:, payload:)
++    key = ENV['WAHA_API_KEY'].presence
++    trusted_url = ENV['WAHA_BASE_URL'].presence
++    raise Integrations::Waha::Error, :credentials_missing unless key && trusted_url
++
++    uri = parse_endpoint(trusted_url)
++    raise Integrations::Waha::Error, :untrusted_waha unless same_origin?(uri, @webhook) && uri.path.chomp('/') == @waha_prefix
++
++    uri.path = "#{@waha_prefix}#{path}"
++    Integrations::Waha::Transport.request(uri, verb: verb, key: key, payload: payload)
++  end
++
++  private
++
++  def parse_endpoint(value, allow_query: false)
++    uri = URI.parse(value) if value.is_a?(String) && value.length <= Limits::URL_LENGTH_LIMIT
++    return uri if uri.is_a?(URI::HTTP) && uri.host.present? && !uri.userinfo && !uri.fragment && (allow_query || !uri.query)
++
++    raise Integrations::Waha::Error, :invalid_endpoint
++  rescue URI::InvalidURIError
++    raise Integrations::Waha::Error, :invalid_endpoint
++  end
++
++  def same_origin?(first, second)
++    [first.scheme, first.hostname, first.port] == [second.scheme, second.hostname, second.port]
++  end
++end
+diff --git a/app/services/integrations/waha/error.rb b/app/services/integrations/waha/error.rb
+new file mode 100644
+index 0000000000..636de0a5a7
+--- /dev/null
++++ b/app/services/integrations/waha/error.rb
+@@ -0,0 +1,5 @@
++class Integrations::Waha::Error < StandardError
++  def initialize(code)
++    super(I18n.t(code, scope: 'custom_waha'))
++  end
++end
+diff --git a/app/services/integrations/waha/message_actions.rb b/app/services/integrations/waha/message_actions.rb
+new file mode 100644
+index 0000000000..8e86b257ca
+--- /dev/null
++++ b/app/services/integrations/waha/message_actions.rb
+@@ -0,0 +1,50 @@
++class Integrations::Waha::MessageActions
++  CONTACT_CHAT_ID = 'waha_whatsapp_chat_id'.freeze
++  CHAT_ID_FORMAT = /\A\d+(?:-\d+)?@(?:c\.us|s\.whatsapp\.net|lid|g\.us)\z/
++
++  def initialize(message)
++    @message = message
++    @connection = Integrations::Waha::Connection.new(message.inbox)
++  end
++
++  def forward(contact)
++    chat_id = contact.custom_attributes[CONTACT_CHAT_ID]
++    raise Integrations::Waha::Error, :contact_not_linked unless chat_id.is_a?(String) && CHAT_ID_FORMAT.match?(chat_id)
++
++    @connection.waha_request('/api/forwardMessage', verb: :post,
++                                                   payload: { session: @connection.session, chatId: chat_id, messageId: serialized_id(mapping) })
++  end
++
++  def edit(text)
++    row = mapping
++    raise Integrations::Waha::Error, :message_not_editable unless from_me?(row)
++
++    path = [@connection.session, 'chats', row['chat_id'], 'messages', serialized_id(row)].map { |part| URI.encode_www_form_component(part) }.join('/')
++    @connection.waha_request("/api/#{path}", verb: :put, payload: { text: text })
++    @message.waha_native_edit = true
++    @message.update!(content: text, content_attributes: @message.content_attributes.merge('waha_edited' => true))
++  end
++
++  private
++
++  def mapping
++    Integrations::Waha::MessageMapping.new(@connection).find!(@message)
++  end
++
++  def from_me?(row)
++    row['from_me'] == 1 || row['from_me'] == true
++  end
++
++  def serialized_id(row)
++    parts = [from_me?(row), normalize_chat_id(row['chat_id']), row['message_id']]
++    parts << normalize_chat_id(row['participant']) if row['participant'].present?
++    parts.join('_')
++  end
++
++  def normalize_chat_id(value)
++    return value if value == 'me' || value.end_with?('@g.us', '@broadcast', '@newsletter')
++    return value.sub(/:\d+(?=@)/, '') if value.end_with?('@lid')
++
++    "#{value.split('@', 2).first.split(':', 2).first}@c.us"
++  end
++end
+diff --git a/app/services/integrations/waha/message_mapping.rb b/app/services/integrations/waha/message_mapping.rb
+new file mode 100644
+index 0000000000..abb3148c09
+--- /dev/null
++++ b/app/services/integrations/waha/message_mapping.rb
+@@ -0,0 +1,55 @@
++class Integrations::Waha::MessageMapping
++  def initialize(connection)
++    @connection = connection
++    @apps = Arel::Table.new(:apps)
++    @chatwoot = Arel::Table.new(:app_chatwoot_chatwoot_messages)
++    @links = Arel::Table.new(:app_chatwoot_message_mappings)
++    @whatsapp = Arel::Table.new(:app_chatwoot_whatsapp_messages)
++  end
++
++  def test!
++    result = fetch(joined_app_query.project(@apps[:pk], @whatsapp[:id].as('mapped_id')).take(1))
++    raise Integrations::Waha::Error, :inbox_not_linked if result.empty?
++  end
++
++  def find!(message)
++    query = joined_app_query
++            .where(@chatwoot[:conversation_id].eq(message.conversation.display_id))
++            .where(@chatwoot[:message_id].eq(message.id))
++            .project(@whatsapp[:chat_id], @whatsapp[:message_id], @whatsapp[:from_me], @whatsapp[:participant])
++            .take(2)
++    rows = fetch(query)
++    raise Integrations::Waha::Error, :message_not_linked if rows.empty?
++    raise Integrations::Waha::Error, :multiple_message_ids if rows.length != 1
++
++    row = rows.first
++    return row if row['chat_id'].is_a?(String) && row['chat_id'].present? && row['message_id'].is_a?(String) && row['message_id'].present?
++
++    raise Integrations::Waha::Error, :message_not_linked
++  end
++
++  private
++
++  def joined_app_query
++    inbox = @connection.inbox
++    @apps.join(@chatwoot, Arel::Nodes::OuterJoin).on(@chatwoot[:app_pk].eq(@apps[:pk]))
++         .join(@links, Arel::Nodes::OuterJoin).on(@links[:app_pk].eq(@apps[:pk]).and(@links[:chatwoot_message_id].eq(@chatwoot[:id])))
++         .join(@whatsapp, Arel::Nodes::OuterJoin).on(@whatsapp[:app_pk].eq(@apps[:pk]).and(@whatsapp[:id].eq(@links[:whatsapp_message_id])))
++         .where(@apps[:app].eq('chatwoot').and(@apps[:enabled].eq(1)))
++         .where(@apps[:id].eq(@connection.app_id).and(@apps[:session].eq(@connection.session)))
++         .where(config_key('accountId').eq(inbox.account_id).and(config_key('inboxId').eq(inbox.id)))
++  end
++
++  def config_key(key)
++    Arel::Nodes::NamedFunction.new('json_extract', [@apps[:config], Arel::Nodes.build_quoted("$.#{key}")])
++  end
++
++  def fetch(query)
++    visitor = Arel::Visitors::SQLite.new(ActiveRecord::Base.connection)
++    sql = visitor.accept(query.ast, Arel::Collectors::SQLString.new).value
++    rows = Integrations::Waha::Transport.request(@connection.datasette_uri(sql: sql))
++    return rows if rows.is_a?(Array) && rows.all? { |row| row.is_a?(Hash) }
++
++    raise Integrations::Waha::Error, :invalid_response
++  end
++end
+diff --git a/app/services/integrations/waha/transport.rb b/app/services/integrations/waha/transport.rb
+new file mode 100644
+index 0000000000..842216b928
+--- /dev/null
++++ b/app/services/integrations/waha/transport.rb
+@@ -0,0 +1,68 @@
++class Integrations::Waha::Transport
++  MAX_RESPONSE_BYTES = 1.megabyte
++  BLOCKED_NETWORKS = %w[0.0.0.0/8 169.254.0.0/16 224.0.0.0/4 ::/128 fe80::/10 ff00::/8 fd00:ec2::254/128].map { |range| IPAddr.new(range) }.freeze
++
++  def self.request(uri, verb: :get, key: nil, payload: nil)
++    new(uri).request(verb, key, payload)
++  end
++
++  def initialize(uri)
++    @uri = uri
++  end
++
++  def request(verb, key, payload)
++    request_class = { get: Net::HTTP::Get, post: Net::HTTP::Post, put: Net::HTTP::Put }.fetch(verb)
++    request = request_class.new(@uri.request_uri)
++    request['Accept'] = 'application/json'
++    request['X-Api-Key'] = key if key
++    if payload
++      request['Content-Type'] = 'application/json'
++      request.body = JSON.generate(payload)
++    end
++
++    raw = read_response(request, verb)
++    raw.empty? ? {} : JSON.parse(raw)
++  rescue JSON::ParserError
++    raise Integrations::Waha::Error, :invalid_response
++  rescue Net::OpenTimeout, Net::ReadTimeout, Net::WriteTimeout, SocketError, EOFError, SystemCallError, OpenSSL::SSL::SSLError
++    raise Integrations::Waha::Error, verb == :get ? :unreachable : :operation_unconfirmed
++  end
++
++  private
++
++  def read_response(request, verb)
++    body = +''
++    connection.start do |http|
++      http.request(request) do |response|
++        unless response.is_a?(Net::HTTPSuccess)
++          raise Integrations::Waha::Error, response.code.to_i >= 500 && verb != :get ? :operation_unconfirmed : :request_rejected
++        end
++
++        response.read_body do |chunk|
++          raise Integrations::Waha::Error, :invalid_response if body.bytesize + chunk.bytesize > MAX_RESPONSE_BYTES
++
++          body << chunk
++        end
++      end
++    end
++    body
++  end
++
++  def connection
++    host = @uri.hostname
++    address = Addrinfo.getaddrinfo(host, @uri.port, nil, :STREAM).first
++    raise Integrations::Waha::Error, :unreachable unless address
++
++    ip = IPAddr.new(address.ip_address).native
++    raise Integrations::Waha::Error, :invalid_endpoint if ip.loopback? || BLOCKED_NETWORKS.any? { |network| network.include?(ip) }
++
++    Net::HTTP.new(host, @uri.port, nil).tap do |http|
++      http.ipaddr = address.ip_address
++      http.use_ssl = @uri.scheme == 'https'
++      http.open_timeout = 2
++      http.read_timeout = 5
++      http.write_timeout = 3
++      http.max_retries = 0
++    end
++  end
++end
+diff --git a/config/locales/en.yml b/config/locales/en.yml
+index 7999a7e5a6..a48465e489 100644
+--- a/config/locales/en.yml
++++ b/config/locales/en.yml
+@@ -30,6 +30,21 @@
+ # available at https://guides.rubyonrails.org/i18n.html.
+ 
+ en:
++  custom_waha:
++    invalid_endpoint: 'Enter a valid HTTP or HTTPS endpoint.'
++    invalid_webhook: 'The inbox webhook does not identify a WAHA Chatwoot app and session.'
++    credentials_missing: 'The Chatwoot server is missing the WAHA API URL or key.'
++    untrusted_waha: 'The inbox webhook does not match the configured WAHA API server.'
++    unreachable: 'Could not connect to Datasette.'
++    invalid_response: 'The service returned an unexpected response.'
++    request_rejected: 'The service rejected the request. The message may no longer be available for this action.'
++    operation_unconfirmed: 'The WAHA action could not be confirmed. Check WhatsApp before trying again.'
++    inbox_not_linked: 'Datasette responded, but no WAHA integration matches this account, inbox, and session.'
++    message_not_linked: 'The original WhatsApp message could not be found in the WAHA mapping.'
++    multiple_message_ids: 'This message has multiple WhatsApp parts and cannot be sent as a single forward.'
++    contact_not_linked: 'This contact does not have a WhatsApp chat ID in the selected inbox.'
++    message_not_editable: 'Only sent WhatsApp text messages can be edited.'
++    invalid_edit_text: 'Enter a valid replacement message.'
+   custom_message_forwarding:
+     invalid_search: 'Enter a search term with up to 100 characters.'
+     invalid_contact: 'Select a valid contact from this inbox.'
+diff --git a/config/routes.rb b/config/routes.rb
+index 2ea37f9269..bbc72cec28 100644
+--- a/config/routes.rb
++++ b/config/routes.rb
+@@ -209,6 +209,7 @@ Rails.application.routes.draw do
+               resources :campaign_history, only: [:index] if ChatwootApp.enterprise?
+               resources :messages, only: [:index, :create, :destroy, :update] do
+                 resource :forwarding, only: [:show, :create], controller: 'message_forwards'
++                resource :waha_edit, only: [:update], controller: 'waha_edits'
+                 post :auto_translate, on: :collection if ChatwootApp.enterprise?
+                 member do
+                   post :translate
+@@ -365,6 +366,7 @@ Rails.application.routes.draw do
+             post :register_webhook, on: :member
+             post :reset_secret, on: :member
+             post :rotate_hmac_token, on: :member
++            post :test_datasette, on: :member
+             if ChatwootApp.enterprise?
+               resource :conference, only: %i[create destroy], controller: 'conference' do
+                 get :token, on: :member

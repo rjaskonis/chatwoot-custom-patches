@@ -1,0 +1,20 @@
+# Merge these settings into the existing production Compose file.
+# Use the actual service names. If database preparation is run as a command
+# instead of a service, run it using the same image as Rails.
+x-chatwoot-custom-image: &chatwoot-custom-image chatwoot-custom:4.20.1-custom-v1.0.0
+
+services:
+  rails:
+    image: *chatwoot-custom-image
+    pull_policy: build
+    build:
+      context: https://github.com/rjaskonis/chatwoot-custom-patches.git#custom-v1.0.0
+      dockerfile: Dockerfile
+      args:
+        CHATWOOT_BASE: chatwoot/chatwoot:v4.20.1
+  sidekiq:
+    image: *chatwoot-custom-image
+    pull_policy: never
+  db-prepare:
+    image: *chatwoot-custom-image
+    pull_policy: never

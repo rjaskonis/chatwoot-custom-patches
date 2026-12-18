@@ -1,0 +1,211 @@
+diff --git a/app/services/integrations/waha/connection.rb b/app/services/integrations/waha/connection.rb
+index 1ddd9fe742..99c25ffee2 100644
+--- a/app/services/integrations/waha/connection.rb
++++ b/app/services/integrations/waha/connection.rb
+@@ -16,7 +16,7 @@ class Integrations::Waha::Connection
+     uri
+   end
+ 
+-  def waha_request(path, verb:, payload:)
++  def waha_request(path, verb:, payload: nil)
+     key = Integrations::Waha::Credentials.new(inbox.channel).api_key(@webhook)
+     raise Integrations::Waha::Error, :credentials_missing unless key
+ 
+diff --git a/app/services/integrations/waha/edit_content.rb b/app/services/integrations/waha/edit_content.rb
+new file mode 100644
+index 0000000000..c9425311e2
+--- /dev/null
++++ b/app/services/integrations/waha/edit_content.rb
+@@ -0,0 +1,55 @@
++class Integrations::Waha::EditContent
++  # The live WAHA integration puts the colon outside the bold author name.
++  AUTHOR_HEADER = /\A\*[^*\r\n]+\*:\r?\n/
++
++  def initialize(original_body:, remote_body:, original_digest:)
++    @original_body = normalize_line_endings(original_body)
++    @remote_body = remote_body
++    @original_digest = original_digest
++  end
++
++  def with_replacement(text)
++    header, body = split_remote_body
++    # GOWS can keep returning the pre-edit text for the original message ID.
++    [header + whatsapp_body(text), @original_digest || body_digest(body)]
++  end
++
++  private
++
++  def split_remote_body
++    return ['', @remote_body] if matching_body?(@remote_body)
++
++    header = @remote_body[AUTHOR_HEADER]
++    if header
++      body = @remote_body.delete_prefix(header)
++      return [header, body] if matching_body?(body)
++    end
++
++    raise Integrations::Waha::Error, :original_message_changed
++  end
++
++  def matching_body?(body)
++    normalized = normalize_line_endings(body)
++    normalized == @original_body || normalized == whatsapp_body(@original_body) || body_digest(normalized) == @original_digest
++  end
++
++  def body_digest(body)
++    Digest::SHA256.hexdigest(normalize_line_endings(body))
++  end
++
++  def normalize_line_endings(text)
++    text.gsub("\r\n", "\n")
++  end
++
++  # Match the WAHA Chatwoot integration's text conversion so formatted messages
++  # can be compared with the stored body without guessing which line is the author.
++  def whatsapp_body(text)
++    normalized = Messages::WebhookContentNormalizer.normalize(normalize_line_endings(text))
++    normalized
++      .gsub(/(?<!\*)\*(?!\*)([^\n]*?)\*(?!\*)|(?<!_)_(?!_)([^\n]*?)_(?!_)/) { "_#{Regexp.last_match(1) || Regexp.last_match(2)}_" }
++      .gsub(/\*\*([^\n]*?)\*\*/, '*\1*')
++      .gsub(/~~([^\n]*?)~~/, '~\1~')
++      .gsub(%r{\[([^\]]+)\]\((https?://[^\s)]+)\)}, '\1 (\2)')
++      .gsub(/^[-+*] (.*)/, '* \1')
++  end
++end
+diff --git a/app/services/integrations/waha/message_actions.rb b/app/services/integrations/waha/message_actions.rb
+index 8e86b257ca..f9860782dc 100644
+--- a/app/services/integrations/waha/message_actions.rb
++++ b/app/services/integrations/waha/message_actions.rb
+@@ -19,14 +19,28 @@ class Integrations::Waha::MessageActions
+     row = mapping
+     raise Integrations::Waha::Error, :message_not_editable unless from_me?(row)
+ 
+-    path = [@connection.session, 'chats', row['chat_id'], 'messages', serialized_id(row)].map { |part| URI.encode_www_form_component(part) }.join('/')
+-    @connection.waha_request("/api/#{path}", verb: :put, payload: { text: text })
++    path = edit_path(row)
++    original = @connection.waha_request(path, verb: :get)
++    unless original.is_a?(Hash) && original['fromMe'] == true && original['body'].is_a?(String)
++      raise Integrations::Waha::Error, :original_message_unreadable
++    end
++
++    attributes = @message.content_attributes
++    edit_content = Integrations::Waha::EditContent.new(original_body: @message.content, remote_body: original['body'],
++                                                       original_digest: attributes['waha_original_body_digest'])
++    content, original_digest = edit_content.with_replacement(text)
++    @connection.waha_request(path, verb: :put, payload: { text: content })
+     @message.waha_native_edit = true
+-    @message.update!(content: text, content_attributes: @message.content_attributes.merge('waha_edited' => true))
++    @message.update!(content: text, content_attributes: attributes.merge('waha_edited' => true, 'waha_original_body_digest' => original_digest))
+   end
+ 
+   private
+ 
++  def edit_path(row)
++    parts = [@connection.session, 'chats', row['chat_id'], 'messages', serialized_id(row)]
++    "/api/#{parts.map { |part| URI.encode_www_form_component(part) }.join('/')}"
++  end
++
+   def mapping
+     Integrations::Waha::MessageMapping.new(@connection).find!(@message)
+   end
+diff --git a/app/services/integrations/waha/transport.rb b/app/services/integrations/waha/transport.rb
+index 842216b928..94a2e17f93 100644
+--- a/app/services/integrations/waha/transport.rb
++++ b/app/services/integrations/waha/transport.rb
+@@ -25,7 +25,9 @@ class Integrations::Waha::Transport
+   rescue JSON::ParserError
+     raise Integrations::Waha::Error, :invalid_response
+   rescue Net::OpenTimeout, Net::ReadTimeout, Net::WriteTimeout, SocketError, EOFError, SystemCallError, OpenSSL::SSL::SSLError
+-    raise Integrations::Waha::Error, verb == :get ? :unreachable : :operation_unconfirmed
++    raise Integrations::Waha::Error, :operation_unconfirmed unless verb == :get
++
++    raise Integrations::Waha::Error, key ? :original_message_unreadable : :unreachable
+   end
+ 
+   private
+diff --git a/config/locales/en.yml b/config/locales/en.yml
+index fb5c4cc771..6517be7879 100644
+--- a/config/locales/en.yml
++++ b/config/locales/en.yml
+@@ -46,6 +46,8 @@ en:
+     contact_not_linked: 'This contact does not have a WhatsApp chat ID in the selected inbox.'
+     message_not_editable: 'Only sent WhatsApp text messages can be edited.'
+     invalid_edit_text: 'Enter a valid replacement message.'
++    original_message_unreadable: 'Could not read the original WhatsApp message. No edit was sent.'
++    original_message_changed: 'The WhatsApp text does not match the original in Chatwoot. No edit was sent.'
+   custom_message_forwarding:
+     invalid_search: 'Enter a search term with up to 100 characters.'
+     invalid_contact: 'Select a valid contact from this inbox.'
+diff --git a/spec/services/integrations/waha/message_actions_spec.rb b/spec/services/integrations/waha/message_actions_spec.rb
+new file mode 100644
+index 0000000000..50a44d8715
+--- /dev/null
++++ b/spec/services/integrations/waha/message_actions_spec.rb
+@@ -0,0 +1,67 @@
++require 'rails_helper'
++
++RSpec.describe Integrations::Waha::MessageActions do
++  let(:author) { create(:user, name: 'Original Agent') }
++  let(:channel) do
++    create(:channel_api, waha_integration: true, datasette_url: 'https://datasette.example.com',
++                         webhook_url: 'https://waha.example.com/webhooks/chatwoot/session/app')
++  end
++  let(:conversation) { create(:conversation, inbox: channel.inbox, account: channel.account) }
++  let(:message) { create(:message, conversation: conversation, message_type: :outgoing, sender: author, content: '**Olá**') }
++  let(:path) { '/api/session/chats/15550001111%40c.us/messages/true_15550001111%40c.us_OUT' }
++  let(:uri) { URI("https://waha.example.com#{path}") }
++  let(:key) { 'test-waha-key' }
++
++  before do
++    Integrations::Waha::Credentials.new(channel).save!(key)
++    allow(Integrations::Waha::MessageMapping).to receive(:new).and_return(
++      instance_double(Integrations::Waha::MessageMapping, find!: { 'chat_id' => '15550001111@c.us', 'message_id' => 'OUT', 'from_me' => 1 })
++    )
++  end
++
++  it 'preserves the exact original WhatsApp author line across edits and keeps it out of Chatwoot' do
++    # The label on the wire can differ from the agent's current profile name.
++    header = "*Nome anterior*:\n"
++    # GOWS keeps returning the unedited content from GET even after PUT succeeds.
++    allow(Integrations::Waha::Transport).to receive(:request).with(uri, verb: :get, key: key, payload: nil)
++                                                            .and_return({ 'fromMe' => true, 'body' => "#{header}*Olá*" })
++    expect(Integrations::Waha::Transport).to receive(:request).with(uri, verb: :put, key: key, payload: { text: "#{header}Primeira edição" })
++    expect(Integrations::Waha::Transport).to receive(:request).with(uri, verb: :put, key: key, payload: { text: "#{header}Segunda edição" })
++
++    ["Primeira edição", "Segunda edição"].each do |text|
++      described_class.new(message.reload).edit(text)
++      expect(message.reload).to have_attributes(content: text, sender: author)
++    end
++  end
++
++  it 'does not add an author line when the original starts with authored bold text' do
++    message.update!(content: "**Atenção:**\nConfirme o endereço")
++    allow(Integrations::Waha::Transport).to receive(:request).with(uri, verb: :get, key: key, payload: nil)
++                                                            .and_return({ 'fromMe' => true, 'body' => "*Atenção:*\nConfirme o endereço" })
++    expect(Integrations::Waha::Transport).to receive(:request).with(uri, verb: :put, key: key, payload: { text: 'Novo texto' })
++
++    described_class.new(message).edit('Novo texto')
++
++    expect(message.reload.content).to eq('Novo texto')
++  end
++
++  it 'does not edit either copy if the original body differs from Chatwoot' do
++    allow(Integrations::Waha::Transport).to receive(:request).with(uri, verb: :get, key: key, payload: nil)
++                                                            .and_return({ 'fromMe' => true, 'body' => "*Original Agent*:\nTexto diferente" })
++    expect(Integrations::Waha::Transport).not_to receive(:request).with(uri, verb: :put, key: key, payload: anything)
++
++    expect { described_class.new(message).edit('Novo texto') }
++      .to raise_error(Integrations::Waha::Error, I18n.t('custom_waha.original_message_changed'))
++    expect(message.reload.content).to eq('**Olá**')
++  end
++
++  it 'does not edit either copy if the original cannot be read' do
++    allow(Integrations::Waha::Transport).to receive(:request).with(uri, verb: :get, key: key, payload: nil)
++                                                            .and_raise(Integrations::Waha::Error, :original_message_unreadable)
++    expect(Integrations::Waha::Transport).not_to receive(:request).with(uri, verb: :put, key: key, payload: anything)
++
++    expect { described_class.new(message).edit('Novo texto') }
++      .to raise_error(Integrations::Waha::Error, I18n.t('custom_waha.original_message_unreadable'))
++    expect(message.reload.content).to eq('**Olá**')
++  end
++end

@@ -1,0 +1,264 @@
+diff --git a/app/builders/messages/message_builder.rb b/app/builders/messages/message_builder.rb
+index 5a632b7f6a..bb1e50ad11 100644
+--- a/app/builders/messages/message_builder.rb
++++ b/app/builders/messages/message_builder.rb
+@@ -28,6 +28,8 @@ class Messages::MessageBuilder
+     # When the message has no quoted content, it will just be rendered as a regular message
+     # The frontend is equipped to handle this case
+     process_email_content
++    @message.content_attributes.delete(Integrations::Waha::EditEcho::ATTRIBUTE)
++    Integrations::Waha::EditEcho.mark(@message)
+     @message.save!
+     @message
+   end
+diff --git a/app/controllers/api/v1/accounts/conversations/messages_controller.rb b/app/controllers/api/v1/accounts/conversations/messages_controller.rb
+index 1e41c32f3b..8984133641 100644
+--- a/app/controllers/api/v1/accounts/conversations/messages_controller.rb
++++ b/app/controllers/api/v1/accounts/conversations/messages_controller.rb
+@@ -74,7 +74,7 @@ class Api::V1::Accounts::Conversations::MessagesController < Api::V1::Accounts::
+ 
+   def claim_message_retry
+     message.with_lock do
+-      next false unless message.failed?
++      next false unless message.failed? && !message.waha_outgoing_echo?
+ 
+       Messages::StatusUpdateService.new(message, 'sent').perform
+       clear_source_id unless @conversation.inbox.api? || @conversation.inbox.web_widget?
+diff --git a/app/javascript/dashboard/components-next/message/Message.vue b/app/javascript/dashboard/components-next/message/Message.vue
+index 894af9d009..74efee8ffa 100644
+--- a/app/javascript/dashboard/components-next/message/Message.vue
++++ b/app/javascript/dashboard/components-next/message/Message.vue
+@@ -489,6 +489,8 @@ const contextMenuEnabledOptions = computed(() => {
+ });
+ 
+ const shouldRenderMessage = computed(() => {
++  if (props.contentAttributes?.wahaEditEcho) return false;
++
+   const hasAttachments = !!(props.attachments && props.attachments.length > 0);
+   const isEmailContentType = props.contentType === CONTENT_TYPES.INCOMING_EMAIL;
+   const isUnsupported = props.contentAttributes?.isUnsupported;
+@@ -699,6 +701,10 @@ provideMessageContext({
+         class="[grid-area:meta]"
+         :class="flexOrientationClass"
+         :error="contentAttributes.externalError"
++        :retry-disabled="
++          inbox.additional_attributes?.waha_integration === true &&
++          contentAttributes.externalEcho === true
++        "
+         @retry="emit('retry')"
+       />
+     </div>
+diff --git a/app/javascript/dashboard/components-next/message/MessageError.vue b/app/javascript/dashboard/components-next/message/MessageError.vue
+index fe508c805a..3b7e956a30 100644
+--- a/app/javascript/dashboard/components-next/message/MessageError.vue
++++ b/app/javascript/dashboard/components-next/message/MessageError.vue
+@@ -8,6 +8,7 @@ import { ORIENTATION, MESSAGE_STATUS } from './constants';
+ 
+ defineProps({
+   error: { type: String, required: true },
++  retryDisabled: { type: Boolean, default: false },
+ });
+ 
+ const emit = defineEmits(['retry']);
+@@ -47,7 +48,7 @@ const canRetry = computed(() => {
+       </div>
+     </div>
+     <button
+-      v-if="canRetry"
++      v-if="canRetry && !retryDisabled"
+       type="button"
+       :disabled="status !== MESSAGE_STATUS.FAILED"
+       class="bg-n-alpha-2 rounded-md size-5 grid place-content-center cursor-pointer"
+diff --git a/app/listeners/webhook_listener.rb b/app/listeners/webhook_listener.rb
+index b3353cb473..22504d5860 100644
+--- a/app/listeners/webhook_listener.rb
++++ b/app/listeners/webhook_listener.rb
+@@ -29,7 +29,8 @@ class WebhookListener < BaseListener
+     return unless message.webhook_sendable?
+ 
+     payload = message.webhook_data.merge(event: __method__.to_s)
+-    deliver_webhook_payloads(payload, inbox)
++    deliver_account_webhooks(payload, inbox.account)
++    deliver_api_inbox_webhooks(payload, inbox) unless message.waha_outgoing_echo?
+   end
+ 
+   def message_updated(event)
+@@ -40,8 +41,8 @@ class WebhookListener < BaseListener
+ 
+     payload = message.webhook_data.merge(event: __method__.to_s)
+     deliver_account_webhooks(payload, inbox.account)
+-    # WAHA already applied this edit. Do not echo it to the same API inbox.
+-    deliver_api_inbox_webhooks(payload, inbox) unless event.data[:waha_native_edit]
++    # WAHA already owns these messages. Do not echo them to the same API inbox.
++    deliver_api_inbox_webhooks(payload, inbox) unless event.data[:waha_native_edit] || message.waha_outgoing_echo?
+   end
+ 
+   def webwidget_triggered(event)
+diff --git a/app/models/message.rb b/app/models/message.rb
+index f0e6554b2e..4e88156fac 100644
+--- a/app/models/message.rb
++++ b/app/models/message.rb
+@@ -196,6 +196,10 @@ class Message < ApplicationRecord
+     )
+   end
+ 
++  def waha_outgoing_echo?
++    outgoing? && content_attributes['external_echo'] == true && inbox.api? && inbox.channel.waha_integration == true
++  end
++
+   def webhook_data
+     data = {
+       account: account.webhook_data,
+diff --git a/app/services/integrations/waha/edit_content.rb b/app/services/integrations/waha/edit_content.rb
+index c9425311e2..20ad348f27 100644
+--- a/app/services/integrations/waha/edit_content.rb
++++ b/app/services/integrations/waha/edit_content.rb
+@@ -11,7 +11,7 @@ class Integrations::Waha::EditContent
+   def with_replacement(text)
+     header, body = split_remote_body
+     # GOWS can keep returning the pre-edit text for the original message ID.
+-    [header + whatsapp_body(text), @original_digest || body_digest(body)]
++    [header + self.class.whatsapp_body(text), @original_digest || body_digest(body)]
+   end
+ 
+   private
+@@ -30,7 +30,7 @@ class Integrations::Waha::EditContent
+ 
+   def matching_body?(body)
+     normalized = normalize_line_endings(body)
+-    normalized == @original_body || normalized == whatsapp_body(@original_body) || body_digest(normalized) == @original_digest
++    normalized == @original_body || normalized == self.class.whatsapp_body(@original_body) || body_digest(normalized) == @original_digest
+   end
+ 
+   def body_digest(body)
+@@ -43,8 +43,8 @@ class Integrations::Waha::EditContent
+ 
+   # Match the WAHA Chatwoot integration's text conversion so formatted messages
+   # can be compared with the stored body without guessing which line is the author.
+-  def whatsapp_body(text)
+-    normalized = Messages::WebhookContentNormalizer.normalize(normalize_line_endings(text))
++  def self.whatsapp_body(text)
++    normalized = Messages::WebhookContentNormalizer.normalize(text.gsub("\r\n", "\n"))
+     normalized
+       .gsub(/(?<!\*)\*(?!\*)([^\n]*?)\*(?!\*)|(?<!_)_(?!_)([^\n]*?)_(?!_)/) { "_#{Regexp.last_match(1) || Regexp.last_match(2)}_" }
+       .gsub(/\*\*([^\n]*?)\*\*/, '*\1*')
+diff --git a/app/services/integrations/waha/edit_echo.rb b/app/services/integrations/waha/edit_echo.rb
+new file mode 100644
+index 0000000000..a3660fd955
+--- /dev/null
++++ b/app/services/integrations/waha/edit_echo.rb
+@@ -0,0 +1,38 @@
++# Keep the echo record for WAHA's mapping and status callbacks, but tag it for the dashboard.
++class Integrations::Waha::EditEcho
++  TTL = 10.minutes.to_i
++  ATTRIBUTE = 'waha_edit_echo'.freeze
++  # Match the WAHA pt-BR/en-US API labels, not the similar labels for edits from the app.
++  API_EDIT = /\A\*📱 (?:Enviado via API|Sent via API)\*\n\n(?<body>.+)\n\n✏️ \*(?:Editado no WhatsApp|Edited in WhatsApp)\*\z/m
++
++  def self.track(message, whatsapp_body)
++    key = redis_key(message.conversation_id, message.id, whatsapp_body)
++    token = SecureRandom.uuid
++    Redis::Alfred.setex(key, token, TTL)
++    yield
++  rescue Integrations::Waha::Error
++    Redis::Alfred.delete_if_equals(key, token)
++    raise
++  end
++
++  def self.mark(message)
++    return unless message.waha_outgoing_echo?
++
++    reply_id = message.content_attributes['in_reply_to'].to_s
++    return unless reply_id.match?(/\A[1-9]\d*\z/)
++
++    body = message.content.to_s.gsub("\r\n", "\n")[API_EDIT, :body]
++    return unless body
++
++    whatsapp_body = Integrations::Waha::EditContent.whatsapp_body(body)
++    return unless Redis::Alfred.get(redis_key(message.conversation_id, reply_id, whatsapp_body))
++
++    message.content_attributes[ATTRIBUTE] = true
++  end
++
++  def self.redis_key(conversation_id, message_id, whatsapp_body)
++    digest = Digest::SHA256.hexdigest(whatsapp_body.gsub("\r\n", "\n"))
++    "WAHA_EDIT_ECHO:#{conversation_id}:#{message_id}:#{digest}"
++  end
++  private_class_method :redis_key
++end
+diff --git a/app/services/integrations/waha/message_actions.rb b/app/services/integrations/waha/message_actions.rb
+index f9860782dc..92df0704ad 100644
+--- a/app/services/integrations/waha/message_actions.rb
++++ b/app/services/integrations/waha/message_actions.rb
+@@ -29,7 +29,9 @@ class Integrations::Waha::MessageActions
+     edit_content = Integrations::Waha::EditContent.new(original_body: @message.content, remote_body: original['body'],
+                                                        original_digest: attributes['waha_original_body_digest'])
+     content, original_digest = edit_content.with_replacement(text)
+-    @connection.waha_request(path, verb: :put, payload: { text: content })
++    Integrations::Waha::EditEcho.track(@message, content) do
++      @connection.waha_request(path, verb: :put, payload: { text: content })
++    end
+     @message.waha_native_edit = true
+     @message.update!(content: text, content_attributes: attributes.merge('waha_edited' => true, 'waha_original_body_digest' => original_digest))
+   end
+diff --git a/lib/webhooks/trigger.rb b/lib/webhooks/trigger.rb
+index 57d96f51d5..3762412884 100644
+--- a/lib/webhooks/trigger.rb
++++ b/lib/webhooks/trigger.rb
+@@ -70,7 +70,7 @@ class Webhooks::Trigger
+     when :agent_bot_webhook
+       update_conversation_status(message)
+     when :api_inbox_webhook
+-      update_message_status(error)
++      update_message_status(error) unless message.waha_outgoing_echo?
+     end
+   end
+ 
+diff --git a/spec/services/integrations/waha/edit_echo_spec.rb b/spec/services/integrations/waha/edit_echo_spec.rb
+new file mode 100644
+index 0000000000..515d147c8c
+--- /dev/null
++++ b/spec/services/integrations/waha/edit_echo_spec.rb
+@@ -0,0 +1,42 @@
++require 'rails_helper'
++
++RSpec.describe Integrations::Waha::EditEcho do
++  let(:channel) { create(:channel_api, waha_integration: true, datasette_url: 'https://datasette.example.com') }
++  let(:conversation) { create(:conversation, inbox: channel.inbox, account: channel.account) }
++  let(:original) { create(:message, conversation: conversation, inbox: channel.inbox, account: channel.account, content: 'Original') }
++  let(:wire_body) { "*Agent*:\nEdited" }
++
++  def build_echo(content, reply_to: original.id, external_echo: true)
++    params = ActionController::Parameters.new(content: content, message_type: 'outgoing',
++                                               content_attributes: { in_reply_to: reply_to, external_echo: external_echo })
++    Messages::MessageBuilder.new(create(:user), conversation, params).perform
++  end
++
++  it 'marks the matching echo even when it arrives before the edit request completes' do
++    described_class.track(original, wire_body) do
++      echo = build_echo("*📱 Enviado via API*\n\n**Agent**:\nEdited\n\n✏️ *Editado no WhatsApp*")
++
++      expect(echo.reload.content_attributes).to include('waha_edit_echo' => true, 'in_reply_to' => original.id)
++      expect(original.reload.content).to eq('Original')
++    end
++  end
++
++  it 'keeps edits sent from the app and API echoes with the wrong original or body visible' do
++    described_class.track(original, wire_body) do
++      direct = build_echo("*📱 Enviado do WhatsApp*\n\n**Agent**:\nEdited\n\n✏️ *Editado no WhatsApp*")
++      wrong_reply = build_echo("*📱 Enviado via API*\n\n**Agent**:\nEdited\n\n✏️ *Editado no WhatsApp*", reply_to: nil)
++      different = build_echo("*📱 Enviado via API*\n\n**Agent**:\nAnother edit\n\n✏️ *Editado no WhatsApp*")
++
++      expect([direct, wrong_reply, different]).to all(satisfy { |echo| !echo.content_attributes.key?('waha_edit_echo') })
++    end
++  end
++
++  it 'clears the matching marker when the provider rejects the edit' do
++    expect do
++      described_class.track(original, wire_body) { raise Integrations::Waha::Error, :request_rejected }
++    end.to raise_error(Integrations::Waha::Error)
++
++    echo = build_echo("*📱 Enviado via API*\n\n**Agent**:\nEdited\n\n✏️ *Editado no WhatsApp*")
++    expect(echo.content_attributes).not_to have_key('waha_edit_echo')
++  end
++end
