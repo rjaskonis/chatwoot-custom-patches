@@ -4,11 +4,19 @@
 
 ## Deploy with an existing Compose file
 
-1. Merge the settings from [the production example](examples/compose.production-custom.yaml) into the existing Compose file. Keep the existing environment, commands, dependencies, volumes, networks, and ports. Use the actual Rails and Sidekiq service names, and use the same local image for the existing database preparation command or service. Only Rails declares the build.
-2. Run `docker compose config --quiet` to validate the merged file. Make sure the host can fetch the public Git repository and download the base image and build dependencies. No repository checkout, GitHub credentials, or custom registry is needed on the host.
-3. Back up the database and persistent data before upgrading. In the existing Compose project, run `docker compose up -d --build`. Confirm that the app and Sidekiq started, check the database preparation exit status if it is a service, and verify that all Chatwoot services use the same image ID.
+### One-time setup
 
-Pin the official base image tag and the customization Git ref together. Use a new release tag for each tested change; never move an existing release tag or use `main` in production. For stronger pinning, use the full 40-character Git commit ID in place of the release tag. Use a distinct local image tag for each pair so previous images remain identifiable. To roll back, restore the prior Compose settings and image version; if database migrations ran, verify backward compatibility or restore the appropriate backup before starting the old version.
+Merge the settings from [the production example](examples/compose.production-custom.yaml) into the existing Compose file. Keep the existing environment, commands, dependencies, volumes, networks, and ports. Only Rails declares the build, with `pull_policy: build`. Sidekiq and any existing database preparation service reuse the same local image with `pull_policy: never`. No repository checkout, GitHub credentials, or custom registry is needed on the host.
+
+In Dokploy, save the Raw Compose and leave **Pull latest images on deploy** disabled: the custom image is built on the host, not pulled from a registry.
+
+### Subsequent updates
+
+Deploy again from Dokploy, optionally stopping the stack first. Compose fetches the current head of the `deploy` branch, rebuilds the local image, and reuses cached build layers when possible. No Compose edits are needed. Restarting existing containers without deploying does not fetch updates.
+
+From the command line, use `docker compose up -d --build` in the existing Compose project. Back up persistent data before upgrading and confirm Rails and Sidekiq start with the same image ID.
+
+The `deploy` branch tracks the latest validated patch set for the base image in the example. Maintainers fast-forward it after validating updates. For a fixed version, point the build context to an immutable release tag or the full commit ID. Before rolling back an update that ran migrations, verify database compatibility or restore a suitable backup.
 
 ## Local demo
 
