@@ -96,10 +96,10 @@ index 0000000000..dd479110db
 +  });
 +});
 diff --git a/app/javascript/dashboard/i18n/locale/en/conversation.json b/app/javascript/dashboard/i18n/locale/en/conversation.json
-index 94be215ff8..2808e39ece 100644
+index fda5541838..1386232ff9 100644
 --- a/app/javascript/dashboard/i18n/locale/en/conversation.json
 +++ b/app/javascript/dashboard/i18n/locale/en/conversation.json
-@@ -408,10 +408,10 @@
+@@ -416,10 +416,10 @@
        "LOAD_ERROR": "Could not load contacts for this message.",
        "SEND_ERROR": "Could not confirm the forward. Check the destination before trying again.",
        "SUCCESS": "Message forwarded.",

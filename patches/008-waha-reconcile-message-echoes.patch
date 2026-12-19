@@ -1,5 +1,5 @@
 diff --git a/app/builders/messages/message_builder.rb b/app/builders/messages/message_builder.rb
-index 5a632b7f6a..bb1e50ad11 100644
+index 2ec236ac5f..1df1de4aa3 100644
 --- a/app/builders/messages/message_builder.rb
 +++ b/app/builders/messages/message_builder.rb
 @@ -28,6 +28,8 @@ class Messages::MessageBuilder
@@ -12,10 +12,10 @@ index 5a632b7f6a..bb1e50ad11 100644
      @message
    end
 diff --git a/app/controllers/api/v1/accounts/conversations/messages_controller.rb b/app/controllers/api/v1/accounts/conversations/messages_controller.rb
-index 1e41c32f3b..8984133641 100644
+index cc32d2ee6a..0cf70add63 100644
 --- a/app/controllers/api/v1/accounts/conversations/messages_controller.rb
 +++ b/app/controllers/api/v1/accounts/conversations/messages_controller.rb
-@@ -74,7 +74,7 @@ class Api::V1::Accounts::Conversations::MessagesController < Api::V1::Accounts::
+@@ -76,7 +76,7 @@ class Api::V1::Accounts::Conversations::MessagesController < Api::V1::Accounts::
  
    def claim_message_retry
      message.with_lock do
@@ -70,7 +70,7 @@ index fe508c805a..3b7e956a30 100644
        :disabled="status !== MESSAGE_STATUS.FAILED"
        class="bg-n-alpha-2 rounded-md size-5 grid place-content-center cursor-pointer"
 diff --git a/app/listeners/webhook_listener.rb b/app/listeners/webhook_listener.rb
-index b3353cb473..22504d5860 100644
+index 6f75fc5bc8..81947b1679 100644
 --- a/app/listeners/webhook_listener.rb
 +++ b/app/listeners/webhook_listener.rb
 @@ -29,7 +29,8 @@ class WebhookListener < BaseListener
@@ -95,10 +95,10 @@ index b3353cb473..22504d5860 100644
  
    def webwidget_triggered(event)
 diff --git a/app/models/message.rb b/app/models/message.rb
-index f0e6554b2e..4e88156fac 100644
+index ffed429d12..e1a864847e 100644
 --- a/app/models/message.rb
 +++ b/app/models/message.rb
-@@ -196,6 +196,10 @@ class Message < ApplicationRecord
+@@ -226,6 +226,10 @@ class Message < ApplicationRecord
      )
    end
  

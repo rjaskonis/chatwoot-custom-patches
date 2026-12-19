@@ -1,8 +1,8 @@
 diff --git a/app/javascript/dashboard/i18n/locale/en/inboxMgmt.json b/app/javascript/dashboard/i18n/locale/en/inboxMgmt.json
-index 8fd2ba1181..1a7c0a6a57 100644
+index d53ee1db6c..b3c5c1a876 100644
 --- a/app/javascript/dashboard/i18n/locale/en/inboxMgmt.json
 +++ b/app/javascript/dashboard/i18n/locale/en/inboxMgmt.json
-@@ -1228,6 +1228,10 @@
+@@ -1261,6 +1261,10 @@
        "USE_INBOX_AVATAR_FOR_BOT": "Use inbox name and avatar for the bot"
      },
      "SETTINGS_POPUP": {
@@ -14,7 +14,7 @@ index 8fd2ba1181..1a7c0a6a57 100644
        "MESSENGER_SUB_HEAD": "Place this button inside your body tag",
        "ALLOWED_DOMAINS": {
 diff --git a/app/javascript/dashboard/routes/dashboard/settings/inbox/Settings.vue b/app/javascript/dashboard/routes/dashboard/settings/inbox/Settings.vue
-index 79ec2eac4e..fdbd49dc52 100644
+index f04db6c5e7..1a667b800b 100644
 --- a/app/javascript/dashboard/routes/dashboard/settings/inbox/Settings.vue
 +++ b/app/javascript/dashboard/routes/dashboard/settings/inbox/Settings.vue
 @@ -3,6 +3,9 @@ import { mapGetters } from 'vuex';
@@ -27,7 +27,7 @@ index 79ec2eac4e..fdbd49dc52 100644
  import Avatar from 'next/avatar/Avatar.vue';
  import Banner from 'dashboard/components-next/banner/Banner.vue';
  import Icon from 'dashboard/components-next/icon/Icon.vue';
-@@ -60,6 +63,7 @@ export default {
+@@ -61,6 +64,7 @@ export default {
      Banner,
      BotConfiguration,
      ChannelName,
@@ -35,7 +35,7 @@ index 79ec2eac4e..fdbd49dc52 100644
      CollaboratorsPage,
      ConfigurationPage,
      BandwidthConfiguration,
-@@ -69,6 +73,7 @@ export default {
+@@ -70,6 +74,7 @@ export default {
      CustomerSatisfactionPage,
      FacebookReauthorize,
      GreetingsEditor,
@@ -43,7 +43,7 @@ index 79ec2eac4e..fdbd49dc52 100644
      PreChatFormSettings,
      SettingIntroBanner,
      SettingsToggleSection,
-@@ -116,6 +121,8 @@ export default {
+@@ -117,6 +122,8 @@ export default {
        selectedInboxName: '',
        channelWebsiteUrl: '',
        webhookUrl: '',
@@ -52,7 +52,7 @@ index 79ec2eac4e..fdbd49dc52 100644
        channelWelcomeTitle: '',
        channelWelcomeTagline: '',
        selectedFeatureFlags: [],
-@@ -568,7 +575,10 @@ export default {
+@@ -575,7 +582,10 @@ export default {
  
        this.avatarUrl = this.inbox.avatar_url;
        this.selectedInboxName = this.inbox.name;
@@ -64,7 +64,7 @@ index 79ec2eac4e..fdbd49dc52 100644
        this.greetingEnabled = this.inbox.greeting_enabled || false;
        this.greetingMessage = this.inbox.greeting_message || '';
        this.emailCollectEnabled = this.inbox.enable_email_collect;
-@@ -720,6 +730,12 @@ export default {
+@@ -741,6 +751,12 @@ export default {
              widget_color: this.inbox.widget_color,
              website_url: this.channelWebsiteUrl,
              webhook_url: this.webhookUrl,
@@ -77,7 +77,7 @@ index 79ec2eac4e..fdbd49dc52 100644
              welcome_title: this.channelWelcomeTitle || '',
              welcome_tagline: this.channelWelcomeTagline || '',
              selectedFeatureFlags: this.selectedFeatureFlags,
-@@ -775,11 +791,14 @@ export default {
+@@ -796,11 +812,14 @@ export default {
        this.locktoSingleConversation = value;
      },
    },
@@ -97,7 +97,7 @@ index 79ec2eac4e..fdbd49dc52 100644
    },
  };
  </script>
-@@ -998,6 +1017,30 @@ export default {
+@@ -1019,6 +1038,30 @@ export default {
                />
              </SettingsFieldSection>
  
@@ -128,7 +128,7 @@ index 79ec2eac4e..fdbd49dc52 100644
              <SettingsFieldSection
                v-if="isAPIInbox && inbox.secret"
                :label="
-@@ -1418,7 +1461,7 @@ export default {
+@@ -1439,7 +1482,7 @@ export default {
                <NextButton
                  v-if="isAPIInbox"
                  type="submit"

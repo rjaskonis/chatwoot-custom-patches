@@ -116,10 +116,10 @@ index 0000000000..26330ae718
 +  end
 +end
 diff --git a/app/controllers/api/v1/accounts/inboxes_controller.rb b/app/controllers/api/v1/accounts/inboxes_controller.rb
-index ebb8ea001f..23ca723a32 100644
+index 42c7de228f..4665104482 100644
 --- a/app/controllers/api/v1/accounts/inboxes_controller.rb
 +++ b/app/controllers/api/v1/accounts/inboxes_controller.rb
-@@ -18,6 +18,17 @@ class Api::V1::Accounts::InboxesController < Api::V1::Accounts::BaseController
+@@ -19,6 +19,17 @@ class Api::V1::Accounts::InboxesController < Api::V1::Accounts::BaseController
  
    def show; end
  
@@ -156,7 +156,7 @@ index 9250daa7c8..675d6c1fa9 100644
      return axios.post(
        `${this.url}/${conversationId}/messages/${messageId}/forwarding`,
 diff --git a/app/javascript/dashboard/api/inboxes.js b/app/javascript/dashboard/api/inboxes.js
-index ab40adbc64..03e78deaaa 100644
+index aee4cb6c1f..2d825af69f 100644
 --- a/app/javascript/dashboard/api/inboxes.js
 +++ b/app/javascript/dashboard/api/inboxes.js
 @@ -19,6 +19,13 @@ class Inboxes extends CacheEnabledApiClient {
@@ -394,10 +394,10 @@ index afd3933752..d93d05ddc4 100644
    </Dialog>
  </template>
 diff --git a/app/javascript/dashboard/i18n/locale/en/conversation.json b/app/javascript/dashboard/i18n/locale/en/conversation.json
-index 492e1ffb04..49459f2bcc 100644
+index 6edce4ac5c..3decde47c9 100644
 --- a/app/javascript/dashboard/i18n/locale/en/conversation.json
 +++ b/app/javascript/dashboard/i18n/locale/en/conversation.json
-@@ -407,10 +407,15 @@
+@@ -415,10 +415,15 @@
        "MORE": "Search by name or phone number to narrow the list.",
        "LOAD_ERROR": "Could not load contacts for this message.",
        "SEND_ERROR": "Could not confirm the forward. Check the destination before trying again.",
@@ -415,10 +415,10 @@ index 492e1ffb04..49459f2bcc 100644
        "REPLY_TO": "Reply to this message",
        "FORWARD_EMAIL": "Forward email",
 diff --git a/app/javascript/dashboard/i18n/locale/en/inboxMgmt.json b/app/javascript/dashboard/i18n/locale/en/inboxMgmt.json
-index 1a7c0a6a57..3e1ad0a88e 100644
+index b3c5c1a876..38403645a2 100644
 --- a/app/javascript/dashboard/i18n/locale/en/inboxMgmt.json
 +++ b/app/javascript/dashboard/i18n/locale/en/inboxMgmt.json
-@@ -1232,6 +1232,9 @@
+@@ -1265,6 +1265,9 @@
        "DATASETTE_URL": "URL do Datasette",
        "DATASETTE_URL_PLACEHOLDER": "http://waha-datasette:8001",
        "DATASETTE_URL_REQUIRED": "Enter the Datasette base URL.",
@@ -429,7 +429,7 @@ index 1a7c0a6a57..3e1ad0a88e 100644
        "MESSENGER_SUB_HEAD": "Place this button inside your body tag",
        "ALLOWED_DOMAINS": {
 diff --git a/app/javascript/dashboard/modules/conversations/components/MessageContextMenu.vue b/app/javascript/dashboard/modules/conversations/components/MessageContextMenu.vue
-index 8f09ffcef8..829f03599b 100644
+index ec129d1a08..a58a7fe47c 100644
 --- a/app/javascript/dashboard/modules/conversations/components/MessageContextMenu.vue
 +++ b/app/javascript/dashboard/modules/conversations/components/MessageContextMenu.vue
 @@ -47,7 +47,14 @@ export default {
@@ -459,7 +459,7 @@ index 8f09ffcef8..829f03599b 100644
      handleReplyTo() {
        this.$emit('replyTo', this.message);
        this.handleClose();
-@@ -261,6 +272,15 @@ export default {
+@@ -256,6 +267,15 @@ export default {
            variant="icon"
            @click.stop="handleForwardToContact"
          />
@@ -501,18 +501,10 @@ index afc1daeee1..f5ede880f4 100644
      const wrapper = mountMenu({ forwardEmail: true, copy: true });
      const labels = wrapper.findAll('.menu').map(item => item.text());
 diff --git a/app/javascript/dashboard/routes/dashboard/settings/inbox/Settings.vue b/app/javascript/dashboard/routes/dashboard/settings/inbox/Settings.vue
-index fdbd49dc52..916b0ba6fb 100644
+index 1a667b800b..ed9c72f19c 100644
 --- a/app/javascript/dashboard/routes/dashboard/settings/inbox/Settings.vue
 +++ b/app/javascript/dashboard/routes/dashboard/settings/inbox/Settings.vue
-@@ -22,6 +22,7 @@ import MicrosoftReauthorize from './channels/microsoft/Reauthorize.vue';
- import GoogleReauthorize from './channels/google/Reauthorize.vue';
- import WhatsappReauthorize from './channels/whatsapp/Reauthorize.vue';
- import InboxHealthAPI from 'dashboard/api/inboxHealth';
-+import InboxesAPI from 'dashboard/api/inboxes';
- import PreChatFormSettings from './PreChatForm/Settings.vue';
- import WeeklyAvailability from './components/WeeklyAvailability.vue';
- import GreetingsEditor from 'shared/components/GreetingsEditor.vue';
-@@ -123,6 +124,7 @@ export default {
+@@ -124,6 +124,7 @@ export default {
        webhookUrl: '',
        wahaIntegration: false,
        datasetteUrl: '',
@@ -520,7 +512,7 @@ index fdbd49dc52..916b0ba6fb 100644
        channelWelcomeTitle: '',
        channelWelcomeTagline: '',
        selectedFeatureFlags: [],
-@@ -702,6 +704,26 @@ export default {
+@@ -723,6 +724,26 @@ export default {
        const tabIndex = this.tabs.findIndex(tab => tab.key === tabParam);
        this.selectedTabIndex = tabIndex === -1 ? 0 : tabIndex;
      },
@@ -547,7 +539,7 @@ index fdbd49dc52..916b0ba6fb 100644
      async updateInbox() {
        const bubbleSettings = {
          position: this.widgetBubblePosition,
-@@ -1024,22 +1046,35 @@ export default {
+@@ -1045,22 +1066,35 @@ export default {
                <Checkbox v-model="wahaIntegration" />
                {{ $t('INBOX_MGMT.SETTINGS_POPUP.WAHA_INTEGRATION') }}
              </label>
@@ -599,7 +591,7 @@ index fdbd49dc52..916b0ba6fb 100644
              <SettingsFieldSection
                v-if="isAPIInbox && inbox.secret"
 diff --git a/app/listeners/webhook_listener.rb b/app/listeners/webhook_listener.rb
-index bb44649dd6..b3353cb473 100644
+index 6451b5ccd6..6f75fc5bc8 100644
 --- a/app/listeners/webhook_listener.rb
 +++ b/app/listeners/webhook_listener.rb
 @@ -39,7 +39,9 @@ class WebhookListener < BaseListener
@@ -614,7 +606,7 @@ index bb44649dd6..b3353cb473 100644
  
    def webwidget_triggered(event)
 diff --git a/app/models/message.rb b/app/models/message.rb
-index 069e15d53b..f0e6554b2e 100644
+index ee92f11ede..ffed429d12 100644
 --- a/app/models/message.rb
 +++ b/app/models/message.rb
 @@ -85,6 +85,7 @@ class Message < ApplicationRecord
@@ -625,7 +617,7 @@ index 069e15d53b..f0e6554b2e 100644
  
    enum :message_type, { incoming: 0, outgoing: 1, activity: 2, template: 3 }
    enum :content_type, {
-@@ -267,8 +268,9 @@ class Message < ApplicationRecord
+@@ -319,8 +320,9 @@ class Message < ApplicationRecord
    end
  
    def send_update_event
@@ -638,7 +630,7 @@ index 069e15d53b..f0e6554b2e 100644
  
    def should_index?
 diff --git a/app/policies/inbox_policy.rb b/app/policies/inbox_policy.rb
-index 1b6924931a..b7211a9c64 100644
+index b8a7a137f0..81a367f196 100644
 --- a/app/policies/inbox_policy.rb
 +++ b/app/policies/inbox_policy.rb
 @@ -50,6 +50,10 @@ class InboxPolicy < ApplicationPolicy
@@ -912,13 +904,13 @@ index 0000000000..842216b928
 +  end
 +end
 diff --git a/config/locales/en.yml b/config/locales/en.yml
-index 7999a7e5a6..a48465e489 100644
+index b5a87edd22..391f8542d8 100644
 --- a/config/locales/en.yml
 +++ b/config/locales/en.yml
-@@ -30,6 +30,21 @@
- # available at https://guides.rubyonrails.org/i18n.html.
- 
- en:
+@@ -36,6 +36,21 @@ en:
+       types:
+         contacts: contact
+         conversations: conversation
 +  custom_waha:
 +    invalid_endpoint: 'Enter a valid HTTP or HTTPS endpoint.'
 +    invalid_webhook: 'The inbox webhook does not identify a WAHA Chatwoot app and session.'
@@ -938,10 +930,10 @@ index 7999a7e5a6..a48465e489 100644
      invalid_search: 'Enter a search term with up to 100 characters.'
      invalid_contact: 'Select a valid contact from this inbox.'
 diff --git a/config/routes.rb b/config/routes.rb
-index 2ea37f9269..bbc72cec28 100644
+index 61ed35949e..664d4d29f9 100644
 --- a/config/routes.rb
 +++ b/config/routes.rb
-@@ -209,6 +209,7 @@ Rails.application.routes.draw do
+@@ -212,6 +212,7 @@ Rails.application.routes.draw do
                resources :campaign_history, only: [:index] if ChatwootApp.enterprise?
                resources :messages, only: [:index, :create, :destroy, :update] do
                  resource :forwarding, only: [:show, :create], controller: 'message_forwards'
@@ -949,7 +941,7 @@ index 2ea37f9269..bbc72cec28 100644
                  post :auto_translate, on: :collection if ChatwootApp.enterprise?
                  member do
                    post :translate
-@@ -365,6 +366,7 @@ Rails.application.routes.draw do
+@@ -370,6 +371,7 @@ Rails.application.routes.draw do
              post :register_webhook, on: :member
              post :reset_secret, on: :member
              post :rotate_hmac_token, on: :member

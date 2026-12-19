@@ -124,10 +124,10 @@ index 842216b928..94a2e17f93 100644
  
    private
 diff --git a/config/locales/en.yml b/config/locales/en.yml
-index fb5c4cc771..6517be7879 100644
+index 99fec770d6..3fdea4cc77 100644
 --- a/config/locales/en.yml
 +++ b/config/locales/en.yml
-@@ -46,6 +46,8 @@ en:
+@@ -52,6 +52,8 @@ en:
      contact_not_linked: 'This contact does not have a WhatsApp chat ID in the selected inbox.'
      message_not_editable: 'Only sent WhatsApp text messages can be edited.'
      invalid_edit_text: 'Enter a valid replacement message.'

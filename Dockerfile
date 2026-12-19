@@ -1,10 +1,14 @@
-ARG CHATWOOT_BASE
+ARG CHATWOOT_BASE=chatwoot/chatwoot:v4.21.0
 FROM node:24.22.1-alpine AS node-tools
 FROM ${CHATWOOT_BASE} AS patched
 WORKDIR /app
 COPY patches/*.patch /tmp/chatwoot-patches/
-RUN for patch in /tmp/chatwoot-patches/*.patch; do git apply "$patch" || exit 1; done \
-    && rm -rf /tmp/chatwoot-patches
+RUN set -e; \
+    for patch in /tmp/chatwoot-patches/*.patch; do \
+      echo "Applying ${patch##*/}"; \
+      git apply "$patch"; \
+    done; \
+    rm -rf /tmp/chatwoot-patches
 
 FROM patched AS frontend
 COPY --from=node-tools /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/npm

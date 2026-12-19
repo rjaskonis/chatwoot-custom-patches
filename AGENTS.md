@@ -4,8 +4,8 @@ This repository packages an ordered patch series on top of the official Chatwoot
 
 ## Develop and validate patches
 
-- Use a separate worktree and branch for each task. Match the upstream source to the official image tag declared in Compose (currently `v4.20.1`). Read the upstream `AGENTS.md` and any relevant subtree instructions before editing application code.
-- Apply the existing patches in filename order to a clean upstream worktree. Edit and test the application source there, then generate the next numbered patch against the already-patched baseline. Do not rewrite published patches to deliver a fix; append a new patch. Keep externally visible labels approved for this project, with repository documentation and code in English.
+- Use a separate worktree and branch for each task. Match the upstream source to the official image tag declared in Compose. Read the upstream `AGENTS.md` and any relevant subtree instructions before editing application code.
+- Apply the existing patches in filename order to a clean upstream worktree. Edit and test the application source there, then generate the next numbered patch against the already-patched baseline. For fixes on the same base, append a new patch rather than rewriting published patches. When upgrading the base, port the full ordered series in the upgrade branch and leave the old release tag intact. Keep externally visible labels approved for this project, with repository documentation and code in English.
 - Keep changes scoped. Reuse Chatwoot's components, permissions, APIs, and helpers. Check affected OSS and Enterprise paths and relevant dashboard, API, job, or integration behavior. Avoid migrations and new dependencies unless the feature requires them.
 - Add a regression test for the actual failure or new behavior and run focused checks. Validate the full patch stack and Docker build on the official base, including the frontend tests and asset compilation. Where applicable, verify the packaged image against an isolated local Compose stack. Record anything that could not be tested; a successful build does not validate real WhatsApp delivery or replace missing Ruby specs.
 

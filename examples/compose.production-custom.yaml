@@ -11,7 +11,7 @@ services:
       context: 'https://github.com/rjaskonis/chatwoot-custom-patches.git#deploy'
       dockerfile: Dockerfile
       args:
-        CHATWOOT_BASE: chatwoot/chatwoot:v4.20.1
+        CHATWOOT_BASE: chatwoot/chatwoot:v4.21.0
   sidekiq:
     image: *chatwoot-custom-image
     pull_policy: never

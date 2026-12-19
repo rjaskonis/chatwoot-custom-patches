@@ -1,7 +1,7 @@
 name: chatwoot-custom-demo
 
-# Change only this tag to try another official release.
-x-chatwoot-base: &chatwoot-base chatwoot/chatwoot:v4.20.1
+# Keep this tag aligned with the patch series and Dockerfile.
+x-chatwoot-base: &chatwoot-base chatwoot/chatwoot:v4.21.0
 
 x-chatwoot: &chatwoot
   image: ${DEMO_IMAGE:-chatwoot-custom-patches:local-demo}

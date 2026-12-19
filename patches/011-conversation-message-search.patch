@@ -1,5 +1,5 @@
 diff --git a/app/controllers/api/v1/accounts/conversations/messages_controller.rb b/app/controllers/api/v1/accounts/conversations/messages_controller.rb
-index 8984133641..57f495a522 100644
+index 0cf70add63..fe7a5d5c8f 100644
 --- a/app/controllers/api/v1/accounts/conversations/messages_controller.rb
 +++ b/app/controllers/api/v1/accounts/conversations/messages_controller.rb
 @@ -5,6 +5,13 @@ class Api::V1::Accounts::Conversations::MessagesController < Api::V1::Accounts::
@@ -697,10 +697,10 @@ index f18e6a955e..99cb01bc65 100644
    beforeEach(() => {
      useAlert.mockClear();
 diff --git a/app/javascript/dashboard/i18n/locale/en/conversation.json b/app/javascript/dashboard/i18n/locale/en/conversation.json
-index 2808e39ece..944e2e030d 100644
+index 1386232ff9..0e6f468177 100644
 --- a/app/javascript/dashboard/i18n/locale/en/conversation.json
 +++ b/app/javascript/dashboard/i18n/locale/en/conversation.json
-@@ -156,6 +156,18 @@
+@@ -171,6 +171,18 @@
        "TRANSCRIPT_SHOW_LESS": "Show less",
        "DISMISS_FAILED": "Couldn't dismiss the call. It may keep ringing in your other tabs."
      },
@@ -720,22 +720,22 @@ index 2808e39ece..944e2e030d 100644
        "RESOLVE_ACTION": "Resolve",
        "REOPEN_ACTION": "Reopen",
 diff --git a/config/locales/en.yml b/config/locales/en.yml
-index c7c2638503..643320cdf3 100644
+index 33f708deb0..ea122d7ad0 100644
 --- a/config/locales/en.yml
 +++ b/config/locales/en.yml
-@@ -430,6 +430,7 @@ en:
-       email: '- Email: `%{value}`, matches [`%{contact_name}`](%{contact_url})'
-       phone_number: '- Phone: `%{value}`, matches [`%{contact_name}`](%{contact_url})'
+@@ -471,6 +471,7 @@ en:
+     captain:
+       handoff: 'Transferring to another agent for further assistance.'
      messages:
 +      invalid_search_query: 'Enter a search term between 3 and 200 characters.'
        instagram_story_content: '%{story_sender} mentioned you in the story: '
        instagram_deleted_story_content: This story is no longer available.
        instagram_shared_story_content: 'Shared story'
 diff --git a/config/routes.rb b/config/routes.rb
-index daac975a91..5b39354689 100644
+index d7d23a9002..f0f72b73a4 100644
 --- a/config/routes.rb
 +++ b/config/routes.rb
-@@ -208,6 +208,7 @@ Rails.application.routes.draw do
+@@ -211,6 +211,7 @@ Rails.application.routes.draw do
              scope module: :conversations do
                resources :campaign_history, only: [:index] if ChatwootApp.enterprise?
                resources :messages, only: [:index, :create, :destroy, :update] do

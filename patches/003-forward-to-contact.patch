@@ -195,7 +195,7 @@ index 28f2cd6d2a..ab63a0dcd2 100644
        <ForwardEmailPanel
          v-if="showForwardEmail"
 diff --git a/app/javascript/dashboard/components-next/message/bubbles/Base.vue b/app/javascript/dashboard/components-next/message/bubbles/Base.vue
-index c5f125ff77..c3582868f0 100644
+index 8a0e211f9e..f6e0621cf3 100644
 --- a/app/javascript/dashboard/components-next/message/bubbles/Base.vue
 +++ b/app/javascript/dashboard/components-next/message/bubbles/Base.vue
 @@ -20,6 +20,7 @@ const props = defineProps({
@@ -206,7 +206,7 @@ index c5f125ff77..c3582868f0 100644
    inReplyTo,
    shouldGroupWithNext,
    id,
-@@ -132,6 +133,12 @@ const replyToPreview = computed(() => {
+@@ -133,6 +134,12 @@ const replyToPreview = computed(() => {
          class="prose prose-bubble line-clamp-2"
        />
      </div>
@@ -372,10 +372,10 @@ index 0000000000..afd3933752
 +  </Dialog>
 +</template>
 diff --git a/app/javascript/dashboard/i18n/locale/en/conversation.json b/app/javascript/dashboard/i18n/locale/en/conversation.json
-index 4284322e7b..492e1ffb04 100644
+index 10f4ad1b9e..6edce4ac5c 100644
 --- a/app/javascript/dashboard/i18n/locale/en/conversation.json
 +++ b/app/javascript/dashboard/i18n/locale/en/conversation.json
-@@ -398,7 +398,19 @@
+@@ -406,7 +406,19 @@
        "REMOVE": "Remove",
        "ASSIGN": "Assign"
      },
@@ -396,7 +396,7 @@ index 4284322e7b..492e1ffb04 100644
        "REPLY_TO": "Reply to this message",
        "FORWARD_EMAIL": "Forward email",
 diff --git a/app/javascript/dashboard/modules/conversations/components/MessageContextMenu.vue b/app/javascript/dashboard/modules/conversations/components/MessageContextMenu.vue
-index d4da47a9f3..8f09ffcef8 100644
+index 399376e37b..ec129d1a08 100644
 --- a/app/javascript/dashboard/modules/conversations/components/MessageContextMenu.vue
 +++ b/app/javascript/dashboard/modules/conversations/components/MessageContextMenu.vue
 @@ -47,7 +47,7 @@ export default {
@@ -419,7 +419,7 @@ index d4da47a9f3..8f09ffcef8 100644
      handleReplyTo() {
        this.$emit('replyTo', this.message);
        this.handleClose();
-@@ -248,6 +252,15 @@ export default {
+@@ -243,6 +247,15 @@ export default {
            variant="icon"
            @click.stop="handleTranslate"
          />
@@ -494,13 +494,13 @@ index 0000000000..e5d92c6435
 +  end
 +end
 diff --git a/config/locales/en.yml b/config/locales/en.yml
-index f49006d523..7999a7e5a6 100644
+index 58446792b9..b5a87edd22 100644
 --- a/config/locales/en.yml
 +++ b/config/locales/en.yml
-@@ -30,6 +30,12 @@
- # available at https://guides.rubyonrails.org/i18n.html.
- 
- en:
+@@ -36,6 +36,12 @@ en:
+       types:
+         contacts: contact
+         conversations: conversation
 +  custom_message_forwarding:
 +    invalid_search: 'Enter a search term with up to 100 characters.'
 +    invalid_contact: 'Select a valid contact from this inbox.'
@@ -511,10 +511,10 @@ index f49006d523..7999a7e5a6 100644
      no_accounts: 'No Instagram accounts were shared. Connect again and select an Instagram professional account.'
      connection_expired: 'This Instagram connection has expired. Please start again.'
 diff --git a/config/routes.rb b/config/routes.rb
-index 9124088466..2ea37f9269 100644
+index 75305aeb32..61ed35949e 100644
 --- a/config/routes.rb
 +++ b/config/routes.rb
-@@ -208,6 +208,7 @@ Rails.application.routes.draw do
+@@ -211,6 +211,7 @@ Rails.application.routes.draw do
              scope module: :conversations do
                resources :campaign_history, only: [:index] if ChatwootApp.enterprise?
                resources :messages, only: [:index, :create, :destroy, :update] do
