@@ -14,6 +14,9 @@ RUN ln -s /usr/local/lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
 RUN pnpm test app/javascript/dashboard/modules/conversations/components/specs/MessageContextMenu.spec.js \
     app/javascript/dashboard/components-next/message/specs/MessageList.spec.js \
     app/javascript/dashboard/components-next/message/specs/EditWahaMessageDialog.spec.js \
+    app/javascript/dashboard/components/widgets/conversation/specs/ConversationMessageSearchDialog.spec.js \
+    app/javascript/dashboard/components/widgets/conversation/specs/MessagesViewSearch.spec.js \
+    app/javascript/dashboard/components/widgets/conversation/specs/MoreActions.spec.js \
     && SECRET_KEY_BASE=precompile_placeholder pnpm exec vite build
 
 FROM patched

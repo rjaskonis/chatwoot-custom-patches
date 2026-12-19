@@ -1,0 +1,796 @@
+diff --git a/app/controllers/api/v1/accounts/conversations/messages_controller.rb b/app/controllers/api/v1/accounts/conversations/messages_controller.rb
+index 8984133641..57f495a522 100644
+--- a/app/controllers/api/v1/accounts/conversations/messages_controller.rb
++++ b/app/controllers/api/v1/accounts/conversations/messages_controller.rb
+@@ -5,6 +5,13 @@ class Api::V1::Accounts::Conversations::MessagesController < Api::V1::Accounts::
+     @messages = message_finder.perform
+   end
+ 
++  def search
++    search = ConversationMessageSearch.new(@conversation, params[:q])
++    return render json: { error: I18n.t('conversations.messages.invalid_search_query') }, status: :unprocessable_entity unless search.valid?
++
++    render json: search.perform
++  end
++
+   def create
+     user = Current.user || @resource
+     mb = Messages::MessageBuilder.new(user, @conversation, params)
+diff --git a/app/finders/conversation_message_search.rb b/app/finders/conversation_message_search.rb
+new file mode 100644
+index 0000000000..25abb8cb97
+--- /dev/null
++++ b/app/finders/conversation_message_search.rb
+@@ -0,0 +1,54 @@
++class ConversationMessageSearch
++  MIN_LENGTH = 3
++  MAX_LENGTH = 200
++  LIMIT = 50
++  CONTEXT_LENGTH = 70
++
++  def initialize(conversation, query)
++    @conversation = conversation
++    @query = query
++  end
++
++  def valid?
++    @query.is_a?(String) && @query.strip.length.between?(MIN_LENGTH, MAX_LENGTH)
++  end
++
++  def perform
++    term = @query.strip
++    pattern = "%#{Message.sanitize_sql_like(term)}%"
++    messages = @conversation.messages.chat
++                            .where(Message.arel_table[:content].matches(pattern))
++                            .where(visible_message_attributes)
++                            .reorder(created_at: :desc, id: :desc)
++                            .limit(LIMIT + 1).includes(:sender).to_a
++
++    { messages: messages.first(LIMIT).map { |message| result(message, term) }, more: messages.length > LIMIT }
++  end
++
++  private
++
++  def visible_message_attributes
++    # ActiveRecord's store serializes these attributes as a JSON string inside the JSON column.
++    attributes = Arel::Nodes::InfixOperation.new('#>>', Message.arel_table[:content_attributes], Arel::Nodes.build_quoted('{}'))
++    json = Arel::Nodes::NamedFunction.new('json', [attributes])
++    deleted = Arel::Nodes::InfixOperation.new('->>', json, Arel::Nodes.build_quoted('deleted'))
++    edit_echo = Arel::Nodes::InfixOperation.new('->>', json, Arel::Nodes.build_quoted('waha_edit_echo'))
++    deleted.is_distinct_from('true').and(edit_echo.is_distinct_from('true'))
++  end
++
++  def result(message, term)
++    {
++      id: message.id,
++      sender: message.sender&.name,
++      created_at: message.created_at.to_i,
++      snippet: snippet(message.content, term)
++    }
++  end
++
++  def snippet(content, term)
++    match_index = content.index(/#{Regexp.escape(term)}/i) || 0
++    first = [match_index - CONTEXT_LENGTH, 0].max
++    last = [match_index + term.length + CONTEXT_LENGTH, content.length].min
++    "#{'…' if first.positive?}#{content[first...last]}#{'…' if last < content.length}"
++  end
++end
+diff --git a/app/javascript/dashboard/api/inbox/message.js b/app/javascript/dashboard/api/inbox/message.js
+index 675d6c1fa9..b5d40d4e9b 100644
+--- a/app/javascript/dashboard/api/inbox/message.js
++++ b/app/javascript/dashboard/api/inbox/message.js
+@@ -109,6 +109,13 @@ class MessageApi extends ApiClient {
+     });
+   }
+ 
++  searchConversation(conversationId, query, signal) {
++    return axios.get(`${this.url}/${conversationId}/messages/search`, {
++      params: { q: query },
++      signal,
++    });
++  }
++
+   getForwardingContacts(conversationId, messageId, query, signal) {
+     return axios.get(
+       `${this.url}/${conversationId}/messages/${messageId}/forwarding`,
+diff --git a/app/javascript/dashboard/components/widgets/conversation/ConversationMessageSearchDialog.vue b/app/javascript/dashboard/components/widgets/conversation/ConversationMessageSearchDialog.vue
+new file mode 100644
+index 0000000000..8036dfb400
+--- /dev/null
++++ b/app/javascript/dashboard/components/widgets/conversation/ConversationMessageSearchDialog.vue
+@@ -0,0 +1,145 @@
++<script setup>
++import { computed, nextTick, onMounted, ref, useTemplateRef, watch } from 'vue';
++import { useI18n } from 'vue-i18n';
++import MessageAPI from 'dashboard/api/inbox/message';
++import Dialog from 'dashboard/components-next/dialog/Dialog.vue';
++import { useAbortableRequest } from 'dashboard/composables/useAbortableRequest';
++import { useExactTimestamp } from 'shared/composables/useExactTimestamp';
++
++const props = defineProps({
++  conversationId: { type: Number, required: true },
++});
++const emit = defineEmits(['close', 'select']);
++
++const MIN_QUERY_LENGTH = 3;
++const MAX_QUERY_LENGTH = 200;
++const DEBOUNCE_MS = 1000;
++
++const { t } = useI18n();
++const exactTimestamp = useExactTimestamp();
++const dialog = useTemplateRef('dialog');
++const searchInput = useTemplateRef('searchInput');
++const search = ref('');
++const term = computed(() => search.value.trim());
++const canSearch = computed(
++  () => Array.from(term.value).length >= MIN_QUERY_LENGTH
++);
++const messages = ref([]);
++const more = ref(false);
++const loading = ref(false);
++const error = ref(false);
++const { run, abort } = useAbortableRequest();
++
++onMounted(async () => {
++  dialog.value.open();
++  await nextTick();
++  searchInput.value?.focus();
++});
++
++async function loadMessages(query) {
++  try {
++    const result = await run(async signal => {
++      const { data } = await MessageAPI.searchConversation(
++        props.conversationId,
++        query,
++        signal
++      );
++      return signal.aborted ? null : data;
++    });
++    if (!result) return;
++    messages.value = result.messages;
++    more.value = result.more;
++    loading.value = false;
++  } catch {
++    error.value = true;
++    loading.value = false;
++  }
++}
++
++watch(term, (query, _oldQuery, onCleanup) => {
++  abort();
++  messages.value = [];
++  more.value = false;
++  error.value = false;
++  loading.value = canSearch.value;
++  if (!canSearch.value) return;
++
++  const timer = setTimeout(() => loadMessages(query), DEBOUNCE_MS);
++  onCleanup(() => clearTimeout(timer));
++});
++
++const results = computed(() => {
++  const literal = term.value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
++  if (!literal) return [];
++  const pattern = new RegExp(`(${literal})`, 'giu');
++  return messages.value.map(message => ({
++    ...message,
++    parts: message.snippet.split(pattern),
++  }));
++});
++
++function selectMessage(messageId) {
++  dialog.value.close();
++  emit('select', messageId);
++}
++</script>
++
++<template>
++  <Dialog
++    ref="dialog"
++    :title="t('CONVERSATION.THREAD_SEARCH.TITLE')"
++    :show-confirm-button="false"
++    @close="emit('close')"
++  >
++    <input
++      ref="searchInput"
++      v-model="search"
++      type="search"
++      :maxlength="MAX_QUERY_LENGTH"
++      :aria-label="t('CONVERSATION.THREAD_SEARCH.TITLE')"
++      :placeholder="t('CONVERSATION.THREAD_SEARCH.PLACEHOLDER')"
++      class="w-full rounded-md border border-n-weak bg-n-alpha-2 p-2 text-sm"
++    />
++    <div class="text-sm text-n-slate-11" role="status">
++      <template v-if="!canSearch">
++        {{ t('CONVERSATION.THREAD_SEARCH.MINIMUM') }}
++      </template>
++      <template v-else-if="loading">
++        {{ t('CONVERSATION.THREAD_SEARCH.LOADING') }}
++      </template>
++      <template v-else-if="error">
++        {{ t('CONVERSATION.THREAD_SEARCH.ERROR') }}
++      </template>
++      <template v-else-if="!results.length">
++        {{ t('CONVERSATION.THREAD_SEARCH.EMPTY') }}
++      </template>
++      <template v-else-if="more">
++        {{ t('CONVERSATION.THREAD_SEARCH.MORE') }}
++      </template>
++    </div>
++    <ul v-if="results.length" class="max-h-72 overflow-y-auto">
++      <li v-for="result in results" :key="result.id">
++        <button
++          type="button"
++          class="w-full rounded-md p-2 text-start hover:bg-n-alpha-2 focus-visible:bg-n-alpha-2"
++          @click="selectMessage(result.id)"
++        >
++          <span class="flex justify-between gap-2 text-xs text-n-slate-11">
++            <span>{{
++              result.sender || t('CONVERSATION.THREAD_SEARCH.UNKNOWN_SENDER')
++            }}</span>
++            <time :datetime="new Date(result.created_at * 1000).toISOString()">
++              {{ exactTimestamp(result.created_at) }}
++            </time>
++          </span>
++          <span class="block break-words text-sm text-n-slate-12">
++            <template v-for="(part, index) in result.parts" :key="index">
++              <strong v-if="index % 2">{{ part }}</strong>
++              <template v-else>{{ part }}</template>
++            </template>
++          </span>
++        </button>
++      </li>
++    </ul>
++  </Dialog>
++</template>
+diff --git a/app/javascript/dashboard/components/widgets/conversation/MessagesView.vue b/app/javascript/dashboard/components/widgets/conversation/MessagesView.vue
+index f4025a06d2..af15e8c959 100644
+--- a/app/javascript/dashboard/components/widgets/conversation/MessagesView.vue
++++ b/app/javascript/dashboard/components/widgets/conversation/MessagesView.vue
+@@ -15,7 +15,8 @@ import {
+   useSessionStorage,
+ } from '@vueuse/core';
+ // composable
+-import { useTrack } from 'dashboard/composables';
++import { useAlert, useTrack } from 'dashboard/composables';
++import MessageAPI from 'dashboard/api/inbox/message';
+ import { useCampaignHistory } from 'dashboard/composables/useCampaignHistory';
+ import { useKeyboardEvents } from 'dashboard/composables/useKeyboardEvents';
+ import { useSnakeCase } from 'dashboard/composables/useTransformKeys';
+@@ -194,6 +195,8 @@ export default {
+       heightBeforeLoad: null,
+       conversationPanel: null,
+       hasUserScrolled: false,
++      searchJump: null,
++      searchHistory: null,
+       isProgrammaticScroll: false,
+     };
+   },
+@@ -260,7 +263,10 @@ export default {
+       );
+     },
+     timelineMessages() {
+-      return this.isCampaignHistoryReady ? this.getMessages : [];
++      return (
++        this.searchHistory ??
++        (this.isCampaignHistoryReady ? this.getMessages : [])
++      );
+     },
+     // Check there is a instagram inbox exists with the same instagram_id
+     hasDuplicateInstagramInbox() {
+@@ -383,6 +389,8 @@ export default {
+       if (newChat.id === oldChat.id) {
+         return;
+       }
++      this.searchJump = null;
++      this.searchHistory = null;
+       this.fetchAllAttachmentsFromCurrentChat();
+       this.resetReplyEditorHeight();
+     },
+@@ -425,7 +433,12 @@ export default {
+       emitter.off(BUS_EVENTS.INSERT_INTO_RICH_EDITOR, this.showReplyBox);
+       emitter.off(CMD_AI_ASSIST, this.showReplyBox);
+     },
+-    onScrollToMessage({ messageId = '' } = {}) {
++    onScrollToMessage({ messageId = '', searchConversationId } = {}) {
++      if (searchConversationId) {
++        this.jumpToSearchResult(searchConversationId, messageId);
++        return;
++      }
++
+       this.$nextTick(() => {
+         const messageElement = document.getElementById('message' + messageId);
+         if (messageElement) {
+@@ -438,6 +451,59 @@ export default {
+       });
+       this.makeMessagesRead();
+     },
++    async jumpToSearchResult(conversationId, messageId) {
++      if (this.currentChat.id !== conversationId) return;
++      const jump = Symbol();
++      this.searchJump = jump;
++      const isCurrentJump = () =>
++        this.searchJump === jump && this.currentChat.id === conversationId;
++      const findMessage = () =>
++        this.conversationPanel?.querySelector(`#message${messageId}`);
++
++      try {
++        if (!findMessage()) {
++          const [before, after] = await Promise.all([
++            MessageAPI.getPreviousMessages({
++              conversationId,
++              before: messageId,
++            }),
++            MessageAPI.getPreviousMessages({
++              conversationId,
++              after: messageId - 1,
++            }),
++          ]);
++          if (!isCurrentJump()) return;
++          if (after.data.payload.some(message => message.id === messageId)) {
++            this.searchHistory = [
++              ...before.data.payload,
++              ...after.data.payload,
++            ];
++          }
++        }
++        this.$nextTick(() => {
++          if (!isCurrentJump()) return;
++
++          const message = findMessage();
++          if (!message) {
++            useAlert(this.$t('CONVERSATION.THREAD_SEARCH.JUMP_ERROR'));
++            return;
++          }
++
++          this.hasUserScrolled = true;
++          this.isProgrammaticScroll = true;
++          message.scrollIntoView({ block: 'center' });
++          message.animate([{ opacity: 0.45 }, { opacity: 1 }], 900);
++        });
++      } catch {
++        if (isCurrentJump())
++          useAlert(this.$t('CONVERSATION.THREAD_SEARCH.JUMP_ERROR'));
++      }
++    },
++    returnToRecentMessages() {
++      this.searchJump = null;
++      this.searchHistory = null;
++      this.$nextTick(() => this.scrollToBottom());
++    },
+     addScrollListener() {
+       this.conversationPanel = this.$el.querySelector('.conversation-panel');
+       this.setScrollParams();
+@@ -476,6 +542,7 @@ export default {
+     },
+ 
+     async fetchPreviousMessages(scrollTop = 0) {
++      if (this.searchHistory) return;
+       this.setScrollParams();
+       const shouldLoadMoreMessages =
+         this.currentChat.dataFetched === true &&
+@@ -571,6 +638,17 @@ export default {
+         :banner-message="$t('CONVERSATION.OLD_INSTAGRAM_INBOX_REPLY_BANNER')"
+       />
+     </div>
++    <div
++      v-if="searchHistory"
++      class="flex justify-center border-b border-n-weak py-1"
++    >
++      <NextButton
++        :label="$t('CONVERSATION.THREAD_SEARCH.RETURN_TO_RECENT')"
++        sm
++        ghost
++        @click="returnToRecentMessages"
++      />
++    </div>
+     <MessageList
+       ref="conversationPanelRef"
+       class="conversation-panel flex-shrink flex-grow basis-px flex flex-col overflow-y-auto relative h-full m-0 transition-[padding]"
+@@ -580,7 +658,7 @@ export default {
+       :is-an-email-channel="isAnEmailChannel"
+       :inbox-supports-reply-to="inboxSupportsReplyTo"
+       :messages="timelineMessages"
+-      :campaign-history="visibleCampaignHistory"
++      :campaign-history="searchHistory ? [] : visibleCampaignHistory"
+       @retry="handleMessageRetry"
+     >
+       <template #beforeAll>
+diff --git a/app/javascript/dashboard/components/widgets/conversation/MoreActions.vue b/app/javascript/dashboard/components/widgets/conversation/MoreActions.vue
+index f3a2f05fb1..e6c13aaa6a 100644
+--- a/app/javascript/dashboard/components/widgets/conversation/MoreActions.vue
++++ b/app/javascript/dashboard/components/widgets/conversation/MoreActions.vue
+@@ -1,11 +1,13 @@
+ <script setup>
+-import { computed, onUnmounted } from 'vue';
++import { computed, onUnmounted, ref, watch } from 'vue';
+ import { useToggle } from '@vueuse/core';
+ import { useStore } from 'vuex';
+ import { useAlert } from 'dashboard/composables';
+ import { useI18n } from 'vue-i18n';
+ import { emitter } from 'shared/helpers/mitt';
++import { BUS_EVENTS } from 'shared/constants/busEvents';
+ import EmailTranscriptModal from './EmailTranscriptModal.vue';
++import ConversationMessageSearchDialog from './ConversationMessageSearchDialog.vue';
+ import ResolveAction from '../../buttons/ResolveAction.vue';
+ import ButtonV4 from 'dashboard/components-next/button/Button.vue';
+ import DropdownMenu from 'dashboard/components-next/dropdown-menu/DropdownMenu.vue';
+@@ -24,6 +26,21 @@ const [showEmailActionsModal, toggleEmailModal] = useToggle(false);
+ const [showActionsDropdown, toggleDropdown] = useToggle(false);
+ 
+ const currentChat = computed(() => store.getters.getSelectedChat);
++const showMessageSearch = ref(false);
++
++watch(
++  () => currentChat.value.id,
++  () => {
++    showMessageSearch.value = false;
++  }
++);
++
++function focusSearchResult(messageId) {
++  emitter.emit(BUS_EVENTS.SCROLL_TO_MESSAGE, {
++    messageId,
++    searchConversationId: currentChat.value.id,
++  });
++}
+ const autoTranslate = computed(() => store.getters.getAutoTranslate);
+ 
+ const actionMenuItems = computed(() => {
+@@ -127,6 +144,16 @@ onUnmounted(() => {
+ 
+ <template>
+   <div class="relative flex items-center gap-2 actions--container">
++    <ButtonV4
++      v-tooltip="t('CONVERSATION.THREAD_SEARCH.TITLE')"
++      :aria-label="t('CONVERSATION.THREAD_SEARCH.TITLE')"
++      aria-haspopup="dialog"
++      size="sm"
++      variant="ghost"
++      color="slate"
++      icon="i-lucide-search"
++      @click="showMessageSearch = true"
++    />
+     <ResolveAction
+       :conversation-id="currentChat.id"
+       :status="currentChat.status"
+@@ -160,6 +187,12 @@ onUnmounted(() => {
+         </template>
+       </DropdownMenu>
+     </div>
++    <ConversationMessageSearchDialog
++      v-if="showMessageSearch"
++      :conversation-id="currentChat.id"
++      @close="showMessageSearch = false"
++      @select="focusSearchResult"
++    />
+     <EmailTranscriptModal
+       v-if="showEmailActionsModal"
+       :show="showEmailActionsModal"
+diff --git a/app/javascript/dashboard/components/widgets/conversation/specs/ConversationMessageSearchDialog.spec.js b/app/javascript/dashboard/components/widgets/conversation/specs/ConversationMessageSearchDialog.spec.js
+new file mode 100644
+index 0000000000..387f56e028
+--- /dev/null
++++ b/app/javascript/dashboard/components/widgets/conversation/specs/ConversationMessageSearchDialog.spec.js
+@@ -0,0 +1,110 @@
++import { mount, flushPromises } from '@vue/test-utils';
++import { withFullI18n } from 'test-i18n';
++import MessageAPI from 'dashboard/api/inbox/message';
++import ConversationMessageSearchDialog from '../ConversationMessageSearchDialog.vue';
++
++const i18n = withFullI18n();
++
++vi.mock('dashboard/api/inbox/message', () => ({
++  default: { searchConversation: vi.fn() },
++}));
++
++const Dialog = {
++  template: '<div><slot /></div>',
++  emits: ['close'],
++  methods: {
++    open() {},
++    close() {
++      this.$emit('close');
++    },
++  },
++};
++
++function mountSearch() {
++  return mount(ConversationMessageSearchDialog, {
++    props: { conversationId: 42 },
++    global: { stubs: { Dialog } },
++  });
++}
++
++describe('ConversationMessageSearchDialog', () => {
++  beforeEach(() => {
++    vi.useFakeTimers();
++    i18n.global.locale.value = 'en';
++    MessageAPI.searchConversation.mockReset();
++  });
++
++  afterEach(() => vi.useRealTimers());
++
++  it('waits for three characters and a full second, then shows the highlighted result in pt_BR', async () => {
++    i18n.global.locale.value = 'pt_BR';
++    MessageAPI.searchConversation.mockResolvedValue({
++      data: {
++        messages: [
++          {
++            id: 88,
++            sender: 'Agent',
++            created_at: 1725000000,
++            snippet: 'Use A+B now',
++          },
++        ],
++        more: false,
++      },
++    });
++    const wrapper = mountSearch();
++    const input = wrapper.get('input');
++    await input.setValue(' ab ');
++    await vi.advanceTimersByTimeAsync(1100);
++    expect(MessageAPI.searchConversation).not.toHaveBeenCalled();
++
++    await input.setValue('a+b');
++    await vi.advanceTimersByTimeAsync(999);
++    expect(MessageAPI.searchConversation).not.toHaveBeenCalled();
++    await vi.advanceTimersByTimeAsync(1);
++    await flushPromises();
++
++    expect(MessageAPI.searchConversation).toHaveBeenCalledWith(
++      42,
++      'a+b',
++      expect.anything()
++    );
++    expect(wrapper.get('strong').text()).toBe('A+B');
++    const expectedDate = new Intl.DateTimeFormat('pt-BR', {
++      dateStyle: 'medium',
++      timeStyle: 'short',
++    }).format(new Date(1725000000 * 1000));
++    expect(wrapper.get('time').text()).toBe(expectedDate);
++    await wrapper.get('li button').trigger('click');
++    expect(wrapper.emitted('select')).toEqual([[88]]);
++    expect(wrapper.emitted('close')).toHaveLength(1);
++    wrapper.unmount();
++  });
++
++  it('ignores an old response even if it arrives after the input changes', async () => {
++    let resolveOld;
++    MessageAPI.searchConversation.mockImplementationOnce(
++      () =>
++        new Promise(resolve => {
++          resolveOld = resolve;
++        })
++    );
++    MessageAPI.searchConversation.mockResolvedValueOnce({
++      data: { messages: [], more: false },
++    });
++    const wrapper = mountSearch();
++    const input = wrapper.get('input');
++    await input.setValue('older');
++    await vi.advanceTimersByTimeAsync(1000);
++    const oldSignal = MessageAPI.searchConversation.mock.calls[0][2];
++
++    await input.setValue('newer');
++    expect(oldSignal.aborted).toBe(true);
++    await vi.advanceTimersByTimeAsync(1000);
++    resolveOld({ data: { messages: [{ id: 1, snippet: 'older' }] } });
++    await flushPromises();
++
++    expect(wrapper.find('li').exists()).toBe(false);
++    expect(wrapper.text()).toContain('Nenhuma mensagem encontrada.');
++    wrapper.unmount();
++  });
++});
+diff --git a/app/javascript/dashboard/components/widgets/conversation/specs/MessagesViewSearch.spec.js b/app/javascript/dashboard/components/widgets/conversation/specs/MessagesViewSearch.spec.js
+new file mode 100644
+index 0000000000..57cc4bdb80
+--- /dev/null
++++ b/app/javascript/dashboard/components/widgets/conversation/specs/MessagesViewSearch.spec.js
+@@ -0,0 +1,63 @@
++import MessageAPI from 'dashboard/api/inbox/message';
++import MessagesView from '../MessagesView.vue';
++
++vi.mock('dashboard/api/inbox/message', () => ({
++  default: { getPreviousMessages: vi.fn() },
++}));
++
++const { jumpToSearchResult, returnToRecentMessages } = MessagesView.methods;
++
++function mountSearchContext() {
++  const bubble = { scrollIntoView: vi.fn(), animate: vi.fn() };
++  const context = {
++    currentChat: { id: 42 },
++    searchHistory: null,
++    conversationPanel: {
++      querySelector: () => context.searchHistory && bubble,
++    },
++    $nextTick: callback => callback(),
++    scrollToBottom: vi.fn(),
++  };
++  return { context, bubble };
++}
++
++describe('MessagesView search navigation', () => {
++  beforeEach(() => {
++    MessageAPI.getPreviousMessages.mockReset();
++  });
++
++  it('opens a bounded window around an old result and returns to the live timeline', async () => {
++    MessageAPI.getPreviousMessages.mockImplementation(async ({ before }) => ({
++      data: { payload: before ? [{ id: 79 }] : [{ id: 80 }, { id: 81 }] },
++    }));
++    const { context, bubble } = mountSearchContext();
++
++    await jumpToSearchResult.call(context, 42, 80);
++
++    expect(MessageAPI.getPreviousMessages.mock.calls).toEqual([
++      [{ conversationId: 42, before: 80 }],
++      [{ conversationId: 42, after: 79 }],
++    ]);
++    expect(context.searchHistory.map(({ id }) => id)).toEqual([79, 80, 81]);
++    expect(bubble.scrollIntoView).toHaveBeenCalledWith({ block: 'center' });
++    expect(bubble.animate).toHaveBeenCalledOnce();
++
++    returnToRecentMessages.call(context);
++    expect(context.searchHistory).toBeNull();
++    expect(context.scrollToBottom).toHaveBeenCalledOnce();
++  });
++
++  it('does not show a stale result window after switching conversations', async () => {
++    MessageAPI.getPreviousMessages.mockResolvedValue({
++      data: { payload: [{ id: 80 }] },
++    });
++    const { context, bubble } = mountSearchContext();
++
++    const jump = jumpToSearchResult.call(context, 42, 80);
++    context.currentChat = { id: 43 };
++    await jump;
++
++    expect(context.searchHistory).toBeNull();
++    expect(bubble.scrollIntoView).not.toHaveBeenCalled();
++  });
++});
+diff --git a/app/javascript/dashboard/components/widgets/conversation/specs/MoreActions.spec.js b/app/javascript/dashboard/components/widgets/conversation/specs/MoreActions.spec.js
+index f18e6a955e..99cb01bc65 100644
+--- a/app/javascript/dashboard/components/widgets/conversation/specs/MoreActions.spec.js
++++ b/app/javascript/dashboard/components/widgets/conversation/specs/MoreActions.spec.js
+@@ -65,7 +65,11 @@ const mountMoreActions = ({ autoTranslate, setAutoTranslate = vi.fn() }) => {
+       stubs: {
+         ResolveAction: true,
+         EmailTranscriptModal: true,
+-        ButtonV4: { template: '<button data-more />' },
++        ConversationMessageSearchDialog: true,
++        ButtonV4: {
++          props: ['icon'],
++          template: '<button :data-icon="icon" />',
++        },
+         DropdownMenu: DropdownMenuStub,
+       },
+     },
+@@ -73,9 +77,23 @@ const mountMoreActions = ({ autoTranslate, setAutoTranslate = vi.fn() }) => {
+ };
+ 
+ const openMenu = async wrapper => {
+-  await wrapper.find('[data-more]').trigger('click');
++  await wrapper.get('[data-icon="i-lucide-more-vertical"]').trigger('click');
+ };
+ 
++describe('MoreActions message search', () => {
++  it('opens the search for the selected conversation', async () => {
++    const wrapper = mountMoreActions({});
++    await wrapper.get('[data-icon="i-lucide-search"]').trigger('click');
++
++    expect(
++      wrapper
++        .get('conversation-message-search-dialog-stub')
++        .attributes('conversationid')
++    ).toBe('1');
++    wrapper.unmount();
++  });
++});
++
+ describe('MoreActions auto-translate switch', () => {
+   beforeEach(() => {
+     useAlert.mockClear();
+diff --git a/app/javascript/dashboard/i18n/locale/en/conversation.json b/app/javascript/dashboard/i18n/locale/en/conversation.json
+index 2808e39ece..944e2e030d 100644
+--- a/app/javascript/dashboard/i18n/locale/en/conversation.json
++++ b/app/javascript/dashboard/i18n/locale/en/conversation.json
+@@ -156,6 +156,18 @@
+       "TRANSCRIPT_SHOW_LESS": "Show less",
+       "DISMISS_FAILED": "Couldn't dismiss the call. It may keep ringing in your other tabs."
+     },
++    "THREAD_SEARCH": {
++      "TITLE": "Pesquisar nesta conversa",
++      "PLACEHOLDER": "Digite o texto da mensagem",
++      "MINIMUM": "Digite pelo menos 3 caracteres.",
++      "LOADING": "Pesquisando…",
++      "EMPTY": "Nenhuma mensagem encontrada.",
++      "ERROR": "Não foi possível pesquisar nesta conversa.",
++      "JUMP_ERROR": "Não foi possível abrir essa mensagem.",
++      "RETURN_TO_RECENT": "Voltar às mensagens recentes",
++      "MORE": "Mostrando os 50 resultados mais recentes. Refine a busca para encontrar outras mensagens.",
++      "UNKNOWN_SENDER": "Remetente indisponível"
++    },
+     "HEADER": {
+       "RESOLVE_ACTION": "Resolve",
+       "REOPEN_ACTION": "Reopen",
+diff --git a/config/locales/en.yml b/config/locales/en.yml
+index c7c2638503..643320cdf3 100644
+--- a/config/locales/en.yml
++++ b/config/locales/en.yml
+@@ -430,6 +430,7 @@ en:
+       email: '- Email: `%{value}`, matches [`%{contact_name}`](%{contact_url})'
+       phone_number: '- Phone: `%{value}`, matches [`%{contact_name}`](%{contact_url})'
+     messages:
++      invalid_search_query: 'Enter a search term between 3 and 200 characters.'
+       instagram_story_content: '%{story_sender} mentioned you in the story: '
+       instagram_deleted_story_content: This story is no longer available.
+       instagram_shared_story_content: 'Shared story'
+diff --git a/config/routes.rb b/config/routes.rb
+index daac975a91..5b39354689 100644
+--- a/config/routes.rb
++++ b/config/routes.rb
+@@ -208,6 +208,7 @@ Rails.application.routes.draw do
+             scope module: :conversations do
+               resources :campaign_history, only: [:index] if ChatwootApp.enterprise?
+               resources :messages, only: [:index, :create, :destroy, :update] do
++                get :search, on: :collection
+                 resource :forwarding, only: [:show, :create], controller: 'message_forwards'
+                 resource :waha_edit, only: [:update], controller: 'waha_edits'
+                 post :auto_translate, on: :collection if ChatwootApp.enterprise?
+diff --git a/spec/controllers/api/v1/accounts/conversations/conversation_message_search_spec.rb b/spec/controllers/api/v1/accounts/conversations/conversation_message_search_spec.rb
+new file mode 100644
+index 0000000000..74c8c62cf1
+--- /dev/null
++++ b/spec/controllers/api/v1/accounts/conversations/conversation_message_search_spec.rb
+@@ -0,0 +1,45 @@
++require 'rails_helper'
++
++RSpec.describe 'Conversation message search', type: :request do
++  let(:account) { create(:account) }
++  let(:agent) { create(:user, account: account, role: :agent) }
++  let(:inbox) { create(:inbox, account: account) }
++  let(:conversation) { create(:conversation, account: account, inbox: inbox) }
++  let(:url) { "/api/v1/accounts/#{account.id}/conversations/#{conversation.display_id}/messages/search" }
++  let(:headers) { agent.create_new_auth_token }
++
++  it 'does not let an agent search a conversation outside their inboxes' do
++    get url, params: { q: 'hello' }, headers: headers, as: :json
++
++    expect(response).to have_http_status(:unauthorized)
++  end
++
++  context 'when the agent has access' do
++    before { create(:inbox_member, inbox: inbox, user: agent) }
++
++    it 'returns matching messages in both directions, newest first, without including hidden or other-conversation messages' do
++      incoming = create(:message, account: account, conversation: conversation, content: "#{'x' * 200} A%_ está aqui")
++      outgoing = create(:message, account: account, conversation: conversation, content: 'Confirmo a%_', message_type: :outgoing,
++                                  created_at: incoming.created_at + 1.second)
++      create(:message, account: account, conversation: conversation, content: 'A123')
++      create(:message, account: account, conversation: conversation, content: 'A%_ note', private: true)
++      create(:message, account: account, conversation: conversation, content: 'A%_ edited', content_attributes: { waha_edit_echo: true })
++      create(:message, account: account, conversation: conversation, content: 'A%_ deleted', content_attributes: { deleted: true })
++      other_conversation = create(:conversation, account: account, inbox: inbox)
++      create(:message, account: account, conversation: other_conversation, content: 'A%_ other conversation')
++
++      get url, params: { q: ' a%_ ' }, headers: headers, as: :json
++
++      expect(response).to have_http_status(:ok)
++      results = response.parsed_body.fetch('messages')
++      expect(results.pluck('id')).to eq([outgoing.id, incoming.id])
++      expect(results.last.fetch('snippet')).to start_with('…').and end_with('A%_ está aqui')
++    end
++
++    it 'rejects terms shorter than three characters' do
++      get url, params: { q: ' ab ' }, headers: headers, as: :json
++
++      expect(response).to have_http_status(:unprocessable_entity)
++    end
++  end
++end
