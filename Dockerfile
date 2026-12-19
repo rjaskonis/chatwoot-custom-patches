@@ -21,7 +21,7 @@ RUN pnpm test app/javascript/dashboard/modules/conversations/components/specs/Me
     app/javascript/dashboard/components/widgets/conversation/specs/ConversationMessageSearchDialog.spec.js \
     app/javascript/dashboard/components/widgets/conversation/specs/MessagesViewSearch.spec.js \
     app/javascript/dashboard/components/widgets/conversation/specs/MoreActions.spec.js \
-    && SECRET_KEY_BASE=precompile_placeholder pnpm exec vite build
+    && NODE_OPTIONS=--max-old-space-size=4096 SECRET_KEY_BASE=precompile_placeholder pnpm exec vite build
 
 FROM patched
 COPY --from=frontend /app/public/vite /app/public/vite

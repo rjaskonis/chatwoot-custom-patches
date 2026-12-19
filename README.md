@@ -14,6 +14,8 @@ In Dokploy, save the Raw Compose and leave **Pull latest images on deploy** disa
 
 In Dokploy, click **Deploy** (or **Stop → Deploy** if you prefer to stop first). Compose fetches the current head of the `deploy` branch, rebuilds the local image, and reuses cached build layers when possible. No Compose edits are needed. Just restarting existing containers does not fetch updates.
 
+The frontend build gives Vite a 4 GiB Node.js old-generation heap limit. The build host needs headroom beyond the heap for native memory, Docker, and any running services. If the kernel kills the build for lack of memory, raising the heap limit again will not help.
+
 Check the deployment log for a successful build and confirm Rails and Sidekiq are running. Reload the dashboard and verify the expected feature. If the build fails, check the deploy log before retrying; a failed build does not install the new release.
 
 From the command line, use `docker compose up -d --build` in the existing Compose project. Back up persistent data before upgrading and confirm Rails and Sidekiq start with the same image ID.
