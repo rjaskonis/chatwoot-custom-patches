@@ -12,7 +12,9 @@ In Dokploy, save the Raw Compose and leave **Pull latest images on deploy** disa
 
 ### Subsequent updates
 
-Deploy again from Dokploy, optionally stopping the stack first. Compose fetches the current head of the `deploy` branch, rebuilds the local image, and reuses cached build layers when possible. No Compose edits are needed. Restarting existing containers without deploying does not fetch updates.
+In Dokploy, click **Deploy** (or **Stop → Deploy** if you prefer to stop first). Compose fetches the current head of the `deploy` branch, rebuilds the local image, and reuses cached build layers when possible. No Compose edits are needed. Just restarting existing containers does not fetch updates.
+
+Check the deployment log for a successful build and confirm Rails and Sidekiq are running. Reload the dashboard and verify the expected feature. If the build fails, check the deploy log before retrying; a failed build does not install the new release.
 
 From the command line, use `docker compose up -d --build` in the existing Compose project. Back up persistent data before upgrading and confirm Rails and Sidekiq start with the same image ID.
 
@@ -28,13 +30,13 @@ docker compose -f compose.demo.yaml up -d --build
 The demo initializes a separate database and binds only to localhost. It builds from the current directory by default. To test the production build path without a checkout, save just `compose.demo.yaml` in an empty directory, create the demo `.env` as above and run:
 
 ```bash
-CHATWOOT_CUSTOM_CONTEXT='https://github.com/rjaskonis/chatwoot-custom-patches.git#custom-v1.0.0' \
+CHATWOOT_CUSTOM_CONTEXT='https://github.com/rjaskonis/chatwoot-custom-patches.git#deploy' \
   docker compose -f compose.demo.yaml up -d --build
 ```
 
 Set `DEMO_PORT` if port `18099` is in use. Do not use demo credentials or settings in production.
 
-Open [http://localhost:18099](http://localhost:18099) to sign in or create a test account. Right-click a message bubble to open its context menu.
+Open [http://localhost:18099](http://localhost:18099) to sign in or create a test account. To search the open conversation, click the magnifying glass to the left of **Resolver**. Enter at least three characters, wait a second, then select a result to jump to the original message. Right-click a message bubble to open its context menu.
 
 In an API inbox, choose **Encaminhar** on a regular text or media message, search for an existing contact in that inbox, and confirm. Chatwoot sends a new outgoing message through the inbox's normal delivery path and opens the recipient's conversation. The *Encaminhada* badge is visible only in the Chatwoot dashboard. Private notes cannot be forwarded. For a local test with no real delivery, use an API inbox without a webhook URL.
 
@@ -47,3 +49,7 @@ In marked inboxes, **Encaminhar** asks WAHA to forward the original WhatsApp mes
 To test another official version, edit `x-chatwoot-base` in `compose.demo.yaml` and build the demo again. If a patch no longer matches the official image, the build fails before Compose starts the updated services. A successful build is not a substitute for testing the affected behavior against the new base version.
 
 Stop the demo with `docker compose -f compose.demo.yaml down`.
+
+## Contributing
+
+Read [AGENTS.md](AGENTS.md) for project rules and the [patch development skill](.agents/skills/chatwoot-custom-patches/SKILL.md) for the maintainer workflow.
